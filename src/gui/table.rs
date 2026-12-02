@@ -4,6 +4,7 @@ use crate::gui::game_log::GameLog;
 use crate::gui::widgets::RowWidget;
 use crate::gui::windows::compatibility_report::CompatibilityReport;
 use crate::gui::windows::settings::SettingsWindow;
+use crate::gui::windows::trophy::TrophyWindow;
 use crate::launcher::themes::table_visuals;
 use crate::library::attrac9::Player;
 use crate::library::cache::Db;
@@ -21,6 +22,7 @@ pub struct Table {
     sound: Player,
     custom_settings_window: SettingsWindow, // for the custom settings
     compatibility_report: CompatibilityReport,
+    trophy_window: TrophyWindow,
 }
 
 impl Table {
@@ -183,7 +185,7 @@ impl Table {
                             }
                         }
                         response.context_menu(|ui| {
-                            let (changed, config) = RowWidget::dialog(
+                            let action = RowWidget::dialog(
                                 ui,
                                 &state.config,
                                 &mut state.launcher,
@@ -192,8 +194,16 @@ impl Table {
                                 !game_log.is_running(),
                                 &mut self.compatibility_report,
                             );
-                            folders_changed |= changed;
-                            launch = config.or(launch);
+                            folders_changed |= action.folders_changed;
+                            launch = action.launch.or(launch);
+                            if action.view_trophies {
+                                self.trophy_window.open(
+                                    &ctx,
+                                    &loaded.title,
+                                    &state.keys.trophy_key_set.release_trophy_key,
+                                    state.config.general.console_language,
+                                );
+                            }
                         });
                         if let Some(config) = launch {
                             self.sound.stop();
@@ -205,6 +215,7 @@ impl Table {
         });
         self.custom_settings_window.show(ui, state, true);
         self.compatibility_report.show(ui.ctx());
+        self.trophy_window.show(ui.ctx());
         folders_changed
     }
 

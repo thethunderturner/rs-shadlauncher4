@@ -13,6 +13,12 @@ use std::path::Path;
 pub struct RowWidget;
 pub struct PanelWidget;
 
+pub struct TitleMenuAction {
+    pub folders_changed: bool,
+    pub launch: Option<LaunchConfig>,
+    pub view_trophies: bool,
+}
+
 impl RowWidget {
     pub fn icon(ui: &mut Ui, loaded_title: &LoadedTitle) {
         let size = egui::Vec2::splat(55.0);
@@ -138,7 +144,7 @@ impl RowWidget {
         custom_settings_window: &mut SettingsWindow,
         can_launch: bool,
         compatibility_report: &mut CompatibilityReport,
-    ) -> (bool, Option<LaunchConfig>) {
+    ) -> TitleMenuAction {
         let launch = ui
             .menu_button("Launch", |ui| {
                 for (label, config) in [
@@ -228,7 +234,10 @@ impl RowWidget {
                 .inner
                 .unwrap_or(false);
         ui.add_enabled(false, egui::Button::new("Cheats/Patches"));
-        ui.add_enabled(false, egui::Button::new("Trophy Viewer"));
+        let view_trophies = ui.button("Trophy Viewer").clicked();
+        if view_trophies {
+            ui.close();
+        }
         ui.add_enabled(false, egui::Button::new("SFO Viewer"))
             .on_disabled_hover_text("SFO Viewer is not implemented yet.");
         ui.menu_button("Copy Info", |ui| {
@@ -268,7 +277,11 @@ impl RowWidget {
             }
         });
         ui.add_enabled(false, egui::Button::new("ZAR compression"));
-        (added || removed, launch)
+        TitleMenuAction {
+            folders_changed: added || removed,
+            launch,
+            view_trophies,
+        }
     }
 }
 
