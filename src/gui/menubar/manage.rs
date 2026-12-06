@@ -1,3 +1,4 @@
+use crate::app::State;
 use crate::gui::windows::manage::ManageWindow;
 use eframe::egui;
 use eframe::egui::Button;
@@ -8,7 +9,7 @@ pub struct Manage {
 }
 
 impl Manage {
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) {
         ui.menu_button("Manage", |ui| {
             if ui
                 .add(
@@ -20,11 +21,12 @@ impl Manage {
                 )
                 .clicked()
             {
-                self.window.open = true
+                self.window.open = true;
+                ui.close();
             }
         });
         if self.window.open {
-            self.window.show(ui)
+            self.window.show(ui, state)
         }
     }
 }
