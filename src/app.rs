@@ -1,6 +1,7 @@
 use crate::config::emulator::Config;
 use crate::config::keys::Keys;
 use crate::config::launcher::Launcher;
+use crate::config::users::Users;
 use crate::gui::Gui;
 use crate::launcher::themes::AppTheme;
 use crate::library::cache::LoadedTitles;
@@ -22,6 +23,8 @@ pub struct State {
     pub config: Config,
     pub launcher: Launcher, // launcher config
     pub keys: Keys,
+    pub users: Option<Users>,
+    pub users_error: Option<String>,
     pub loaded_titles: LoadedTitles,
     pub visible_indices: Vec<usize>,
 }
@@ -31,6 +34,10 @@ impl App {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let titles = LoadedTitles::load();
         let visible_indices = (0..titles.loaded_titles.len()).collect();
+        let (users, users_error) = match Users::load() {
+            Ok(users) => (Some(users), None),
+            Err(error) => (None, Some(format!("Could not load users.json: {error}"))),
+        };
         let app = Self {
             gui: Gui::default(),
             state: State {
@@ -40,6 +47,8 @@ impl App {
                 config: Config::load(),
                 launcher: Launcher::load(),
                 keys: Keys::load(),
+                users,
+                users_error,
                 loaded_titles: titles,
                 visible_indices,
             },
