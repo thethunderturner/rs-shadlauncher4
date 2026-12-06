@@ -11,6 +11,19 @@ pub struct Users {
     pub user: Vec<User>,
 }
 
+#[derive(Default, Deserialize, Serialize)]
+pub struct UsersFile<T = Users> {
+    #[serde(rename = "Users")]
+    users: T,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredUsers {
+    Wrapped(UsersFile),
+    Flat(Users),
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct User {
     pub player_index: u8,
@@ -27,13 +40,20 @@ pub struct User {
 impl Users {
     pub fn load() -> io::Result<Self> {
         let path = user_directory()?.join("users.json");
-        serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)
+        let stored = serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)?;
+        match stored {
+            StoredUsers::Wrapped(file) => Ok(file.users),
+            StoredUsers::Flat(users) => {
+                users.save()?;
+                Ok(users)
+            }
+        }
     }
 
     pub fn save(&self) -> io::Result<()> {
         let directory = user_directory()?;
         let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-        serde_json::to_writer_pretty(&mut file, self).map_err(io::Error::other)?;
+        serde_json::to_writer_pretty(&mut file, &UsersFile { users: self }).map_err(io::Error::other)?;
         file.write_all(b"\n")?;
         file.persist(directory.join("users.json"))?;
         Ok(())

@@ -184,8 +184,7 @@ impl ManageWindow {
                                         let label = format!("On ({})", user.shadnet_npid);
                                         ui.add(
                                             egui::Label::new(egui::RichText::new(&label).strong()).truncate(),
-                                        )
-                                        .on_hover_text(label);
+                                        );
                                     } else {
                                         ui.label("Off");
                                     }
