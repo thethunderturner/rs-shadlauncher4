@@ -35,6 +35,10 @@ pub struct InstalledVersion {
 }
 
 impl InstalledVersion {
+    pub fn is_prerelease(&self) -> bool {
+        self.version_type == VersionType::Prerelease.label()
+    }
+
     pub fn executable(&self) -> io::Result<PathBuf> {
         let path = std::path::absolute(&self.path)?;
         if path.is_file() {
@@ -106,6 +110,9 @@ impl Versions {
 
     pub fn add_installation(&mut self, version: InstalledVersion) {
         let installed = &mut self.installed_version;
+        if version.is_prerelease() {
+            installed.retain(|existing| !existing.is_prerelease());
+        }
         let index = installed
             .iter()
             .position(|existing| existing.path == version.path)

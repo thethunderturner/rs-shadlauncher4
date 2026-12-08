@@ -4,7 +4,7 @@ use octocrab::models::repos::{Asset, Release};
 use ring::digest;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -107,51 +107,96 @@ impl PreparedInstall {
         })
     }
 
-    pub fn finish(self, save: impl FnOnce(InstalledVersion) -> io::Result<()>) -> Result<(), String> {
+    pub fn finish(
+        self,
+        installed: &[InstalledVersion],
+        save: impl FnOnce(InstalledVersion) -> io::Result<()>,
+    ) -> Result<(), String> {
         let Self { staging, record } = self;
         let path = record.path.clone();
         let staged_build = staging.path().join("build");
-        let previous_build = staging.path().join("previous");
-        let reinstalling = destination_exists(&path)?;
-        if reinstalling {
-            fs::rename(&path, &previous_build).map_err(|error| {
-                format!("Could not move the previous installation at {}: {error}", path.display())
-            })?;
-        }
-
-        let failure = match fs::rename(&staged_build, &path) {
-            Ok(()) => match save(record) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    if let Err(rollback) = fs::rename(&path, &staged_build) {
-                        let mut message = format!(
-                            "Could not save the installation: {error}. The new build remains at {}: {rollback}",
-                            path.display()
-                        );
-                        if reinstalling {
-                            let _ = staging.keep();
+        let mut previous_builds = Vec::new();
+        let failure = match stage_previous_builds(&record, installed, &mut previous_builds) {
+            Ok(()) => match fs::rename(&staged_build, &path) {
+                Ok(()) => match save(record) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        let mut message = format!("Could not save the installation: {error}");
+                        if let Err(rollback) = fs::rename(&path, &staged_build) {
                             message.push_str(&format!(
-                                " The previous build is at {}.",
-                                previous_build.display()
+                                ". The new build remains at {}: {rollback}",
+                                path.display()
                             ));
                         }
-                        return Err(message);
+                        message
                     }
-                    format!("Could not save the installation: {error}")
-                }
+                },
+                Err(error) => format!("Could not install to {}: {error}", path.display()),
             },
-            Err(error) => format!("Could not install to {}: {error}", path.display()),
+            Err(error) => error,
         };
 
-        if reinstalling && let Err(rollback) = fs::rename(&previous_build, &path) {
-            let _ = staging.keep();
-            return Err(format!(
-                "{failure}. Could not restore the previous build from {}: {rollback}",
-                previous_build.display()
-            ));
+        let mut message = failure;
+        for (original, backup) in previous_builds.into_iter().rev() {
+            if let Err(error) = fs::rename(backup.path().join("build"), &original) {
+                let backup = backup.keep().join("build");
+                message.push_str(&format!(
+                    ". Could not restore {} from {}: {error}",
+                    original.display(),
+                    backup.display()
+                ));
+            }
         }
-        Err(failure)
+        Err(message)
     }
+}
+
+fn stage_previous_builds(
+    record: &InstalledVersion,
+    installed: &[InstalledVersion],
+    previous_builds: &mut Vec<(PathBuf, TempDir)>,
+) -> Result<(), String> {
+    let mut paths = vec![record.path.clone()];
+    if record.is_prerelease() {
+        for old in installed.iter().filter(|old| old.is_prerelease()) {
+            // Only move directories with the name assigned by the GitHub installer.
+            let expected = format!("shadps4-{}", old.name);
+            if old.path.file_name().and_then(|name| name.to_str()) != Some(expected.as_str())
+                || installed
+                    .iter()
+                    .any(|other| !other.is_prerelease() && other.path == old.path)
+                || !destination_exists(&old.path)?
+            {
+                continue;
+            }
+            let path = old.path.canonicalize().map_err(|error| {
+                format!("Could not open the previous installation at {}: {error}", old.path.display())
+            })?;
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+
+    for path in &paths {
+        if paths.iter().any(|other| other != path && other.starts_with(path)) {
+            return Err(format!("Installation directories overlap at {}.", path.display()));
+        }
+    }
+    for path in paths {
+        if destination_exists(&path)? {
+            // Stage on the same filesystem even if the versions directory has changed.
+            let backup = tempfile::Builder::new()
+                .prefix(".shadps4-previous-")
+                .tempdir_in(path.parent().unwrap())
+                .map_err(|error| format!("Could not prepare to replace {}: {error}", path.display()))?;
+            fs::rename(&path, backup.path().join("build")).map_err(|error| {
+                format!("Could not move the previous installation at {}: {error}", path.display())
+            })?;
+            previous_builds.push((path, backup));
+        }
+    }
+    Ok(())
 }
 
 fn destination_exists(path: &Path) -> Result<bool, String> {
@@ -340,5 +385,71 @@ pub fn is_emulator(name: &str) -> bool {
         name.eq_ignore_ascii_case("shadps4")
             || name.eq_ignore_ascii_case("shadps4-sdl.appimage")
             || name.eq_ignore_ascii_case("shadps4-qt.appimage")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::versions::Versions;
+
+    fn build(root: &Path, tag: &str, version_type: VersionType) -> InstalledVersion {
+        let path = root.join(format!("shadps4-{tag}"));
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("marker"), tag).unwrap();
+        InstalledVersion {
+            default: false,
+            codename: String::new(),
+            date: String::new(),
+            name: tag.into(),
+            path,
+            version_type: version_type.label().into(),
+        }
+    }
+
+    #[test]
+    fn prerelease_replaces_previous_builds_after_save() {
+        let old_root = tempfile::tempdir().unwrap();
+        let new_root = tempfile::tempdir().unwrap();
+        let old = build(old_root.path(), "old", VersionType::Prerelease);
+        let older = build(old_root.path(), "older", VersionType::Prerelease);
+        let stable = build(old_root.path(), "stable", VersionType::Release);
+        let mut versions = Versions::default();
+        versions.installed_version = vec![old.clone(), older.clone(), stable.clone()];
+
+        let staging = tempfile::tempdir_in(new_root.path()).unwrap();
+        let mut record = build(staging.path(), "new", VersionType::Prerelease);
+        fs::rename(&record.path, staging.path().join("build")).unwrap();
+        record.path = new_root.path().join("shadps4-new");
+
+        let installed = versions.installed_version.clone();
+        let result = PreparedInstall {
+            staging,
+            record: record.clone(),
+        }
+        .finish(&installed, |_| Err(io::Error::other("save failed")));
+        assert!(result.is_err());
+        assert!(old.path.join("marker").is_file());
+        assert!(older.path.join("marker").is_file());
+        assert!(!record.path.exists());
+
+        let staging = tempfile::tempdir_in(new_root.path()).unwrap();
+        fs::create_dir(staging.path().join("build")).unwrap();
+        PreparedInstall {
+            staging,
+            record: record.clone(),
+        }
+        .finish(&installed, |version| {
+            versions.add_installation(version);
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(!old.path.exists());
+        assert!(!older.path.exists());
+        assert!(stable.path.join("marker").is_file());
+        assert!(record.path.is_dir());
+        assert_eq!(versions.installed_version.len(), 2);
+        assert_eq!(versions.default_installation().unwrap().path, record.path);
     }
 }

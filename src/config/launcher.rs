@@ -1,6 +1,6 @@
 use crate::config::storage::user_directory;
 use crate::library::folders::Folder;
-use crate::versions::{InstalledVersion, Versions};
+use crate::versions::{PreparedInstall, Versions};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::{
@@ -66,8 +66,11 @@ impl Launcher {
         Ok(())
     }
 
-    pub fn save_installed_version(&mut self, version: InstalledVersion) -> io::Result<()> {
-        self.save_version_change(|versions| versions.add_installation(version))
+    pub fn finish_install(&mut self, install: PreparedInstall) -> Result<(), String> {
+        let installed = self.versions.installed_version.clone();
+        install.finish(&installed, |version| {
+            self.save_version_change(|versions| versions.add_installation(version))
+        })
     }
 
     pub fn set_default_version(&mut self, index: usize) -> io::Result<()> {

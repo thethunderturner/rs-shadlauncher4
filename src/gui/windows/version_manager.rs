@@ -340,9 +340,7 @@ impl VersionManager {
             }
         };
         self.install = None;
-        self.install_error = result
-            .and_then(|install| install.finish(|version| launcher.save_installed_version(version)))
-            .err();
+        self.install_error = result.and_then(|install| launcher.finish_install(install)).err();
         ctx.request_repaint();
     }
 
