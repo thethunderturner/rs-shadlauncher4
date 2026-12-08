@@ -2,7 +2,7 @@ use crate::github::{self, MergedPullRequest, Repository};
 use octocrab::models::repos::Asset;
 use ring::digest;
 use semver::Version;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -292,7 +292,6 @@ pub fn install(mut download: Download) -> Result<(), String> {
     )
     .map_err(|error| format!("Could not write the installer: {error}"))?;
     let log_path = download.directory.join("install.log");
-    let log = File::create(&log_path).map_err(|error| error.to_string())?;
     let mut command;
     #[cfg(windows)]
     {
@@ -322,9 +321,16 @@ pub fn install(mut download: Download) -> Result<(), String> {
                 .parent()
                 .ok_or("The launcher has no parent directory.")?,
         )
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().map_err(|error| error.to_string())?)
-        .stderr(log);
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(not(windows))]
+    {
+        let log = fs::File::create(&log_path).map_err(|error| error.to_string())?;
+        command
+            .stdout(log.try_clone().map_err(|error| error.to_string())?)
+            .stderr(log);
+    }
     // AppImage runtime variables point into the old mounted image.
     for key in [
         "APPIMAGE",
@@ -385,7 +391,7 @@ if ! kill -0 "$launcher_pid" 2>/dev/null; then
     mv "$staging/previous" "$target"
     exit 1
 fi
-# Keep the previous executable and installer log for recovery.
+rm -rf -- "$staging"
 "#;
 
 const WINDOWS_INSTALLER: &str = r#"param([int]$LauncherPid, [string]$Target, [string]$Staging)
@@ -407,7 +413,8 @@ try {
         throw
     }
 } catch {
-    Write-Error $_
+    Add-Content -LiteralPath (Join-Path $Staging 'install.log') -Value ($_ | Out-String)
     exit 1
 }
+Remove-Item -LiteralPath $Staging -Recurse -Force
 "#;
