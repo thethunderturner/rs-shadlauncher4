@@ -1,4 +1,7 @@
-use super::{InstalledVersion, OWNER, REPOSITORY, VersionType, github_client, github_runtime};
+use super::{
+    Download, InstalledVersion, SHADPS4, SHADPS4_CANARY, VersionType, canary, github_client, github_runtime,
+};
+use crate::github::Repository;
 use http_body_util::BodyExt;
 use octocrab::models::repos::{Asset, Release};
 use ring::digest;
@@ -23,7 +26,7 @@ pub enum InstallProgress {
 
 impl PreparedInstall {
     pub fn download(
-        tag: String,
+        download: Download,
         directory: &Path,
         mut progress: impl FnMut(InstallProgress),
     ) -> Result<Self, String> {
@@ -31,7 +34,7 @@ impl PreparedInstall {
             let client = github_client()?;
             tokio::time::timeout(
                 Duration::from_secs(600),
-                Self::prepare(&client, tag, directory, &mut progress),
+                Self::prepare(&client, download, directory, &mut progress),
             )
             .await
             .map_err(|_| "The release download timed out. Try again.".to_owned())?
@@ -40,26 +43,33 @@ impl PreparedInstall {
 
     async fn prepare(
         client: &octocrab::Octocrab,
-        tag: String,
+        download: Download,
         directory: &Path,
         progress: &mut impl FnMut(InstallProgress),
     ) -> Result<Self, String> {
-        if tag.is_empty()
-            || tag.len() > 180
-            || tag.ends_with('.')
-            || !tag
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-        {
-            return Err("The release tag cannot be used as an installation directory name.".into());
-        }
-
+        let (repository, release) = match download {
+            Download::Tagged(tag) => (SHADPS4, tagged_release(client, SHADPS4, &tag).await?),
+            Download::Canary(Some(tag)) => {
+                if canary::build_number(&tag).is_none() {
+                    return Err("Invalid shadPS4 Canary tag.".into());
+                }
+                (SHADPS4_CANARY, tagged_release(client, SHADPS4_CANARY, &tag).await?)
+            }
+            Download::Canary(None) => (SHADPS4_CANARY, canary::latest_release(client).await?),
+        };
+        let version_type = if repository.name == SHADPS4_CANARY.name {
+            VersionType::Canary
+        } else if release.prerelease {
+            VersionType::Prerelease
+        } else {
+            VersionType::Release
+        };
         fs::create_dir_all(directory)
             .map_err(|error| format!("Could not create the versions directory: {error}"))?;
         let directory = directory
             .canonicalize()
             .map_err(|error| format!("Could not open the versions directory: {error}"))?;
-        let path = directory.join(format!("shadps4-{tag}"));
+        let path = directory.join(installation_name(&release.tag_name, version_type.label()));
         destination_exists(&path)?;
         let staging = tempfile::Builder::new()
             .prefix(".shadps4-install-")
@@ -68,39 +78,38 @@ impl PreparedInstall {
         let mut archive = tempfile::tempfile_in(staging.path())
             .map_err(|error| format!("Could not create the download file: {error}"))?;
 
-        let release = download_release(client, &tag, &mut archive, progress).await?;
+        let asset = platform_asset(&release.assets)?;
+        download_release(client, repository, &release.tag_name, asset, &mut archive, progress).await?;
         progress(InstallProgress::Extracting);
         extract_build(archive, &staging.path().join("build"))?;
-        let codename = release
-            .name
-            .as_deref()
-            .and_then(|name| {
-                if release.prerelease {
-                    name.rsplit_once('-').map(|(_, revision)| revision)
-                } else {
-                    name.split_once(" - codename ").map(|(_, codename)| codename)
-                }
-            })
-            .unwrap_or_default()
-            .to_owned();
+        let codename = match version_type {
+            VersionType::Canary => canary::archive_commit(&asset.name),
+            VersionType::Prerelease => release
+                .name
+                .as_deref()
+                .and_then(|name| name.rsplit_once('-'))
+                .map(|(_, revision)| revision),
+            VersionType::Release => release
+                .name
+                .as_deref()
+                .and_then(|name| name.split_once(" - codename "))
+                .map(|(_, codename)| codename),
+            VersionType::Custom => None,
+        }
+        .unwrap_or_default()
+        .to_owned();
         let date = release
             .published_at
             .or(release.created_at)
             .map(|date| date.strftime("%Y-%m-%d").to_string())
             .unwrap_or_default();
-        let version_type = if release.prerelease {
-            VersionType::Prerelease
-        } else {
-            VersionType::Release
-        };
-
         Ok(Self {
             staging,
             record: InstalledVersion {
                 default: false,
                 codename,
                 date,
-                name: tag,
+                name: release.tag_name,
                 path,
                 version_type: version_type.label().into(),
             },
@@ -157,24 +166,22 @@ fn stage_previous_builds(
     previous_builds: &mut Vec<(PathBuf, TempDir)>,
 ) -> Result<(), String> {
     let mut paths = vec![record.path.clone()];
-    if record.is_prerelease() {
-        for old in installed.iter().filter(|old| old.is_prerelease()) {
-            // Only move directories with the name assigned by the GitHub installer.
-            let expected = format!("shadps4-{}", old.name);
-            if old.path.file_name().and_then(|name| name.to_str()) != Some(expected.as_str())
-                || installed
-                    .iter()
-                    .any(|other| !other.is_prerelease() && other.path == old.path)
-                || !destination_exists(&old.path)?
-            {
-                continue;
-            }
-            let path = old.path.canonicalize().map_err(|error| {
-                format!("Could not open the previous installation at {}: {error}", old.path.display())
-            })?;
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
+    for old in installed.iter().filter(|old| record.replaces_channel(old)) {
+        // Only move directories with the name assigned by the GitHub installer.
+        let expected = installation_name(&old.name, &old.version_type);
+        if old.path.file_name().and_then(|name| name.to_str()) != Some(expected.as_str())
+            || installed
+                .iter()
+                .any(|other| !record.replaces_channel(other) && other.path == old.path)
+            || !destination_exists(&old.path)?
+        {
+            continue;
+        }
+        let path = old.path.canonicalize().map_err(|error| {
+            format!("Could not open the previous installation at {}: {error}", old.path.display())
+        })?;
+        if !paths.contains(&path) {
+            paths.push(path);
         }
     }
 
@@ -199,6 +206,15 @@ fn stage_previous_builds(
     Ok(())
 }
 
+fn installation_name(tag: &str, version_type: &str) -> String {
+    let prefix = if version_type == VersionType::Canary.label() {
+        "shadps4_"
+    } else {
+        "shadps4-"
+    };
+    format!("{prefix}{tag}")
+}
+
 fn destination_exists(path: &Path) -> Result<bool, String> {
     match path.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => Ok(true),
@@ -208,14 +224,22 @@ fn destination_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
-async fn download_release(
+pub(super) async fn tagged_release(
     client: &octocrab::Octocrab,
+    repository: Repository,
     tag: &str,
-    file: &mut File,
-    progress: &mut impl FnMut(InstallProgress),
 ) -> Result<Release, String> {
-    let repository = client.repos(OWNER, REPOSITORY);
-    let release = repository
+    if tag.is_empty()
+        || tag.len() > 180
+        || tag.ends_with('.')
+        || !tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    {
+        return Err("The release tag cannot be used as an installation directory name.".into());
+    }
+    let release = client
+        .repos(repository.owner, repository.name)
         .releases()
         .get_by_tag(tag)
         .await
@@ -223,7 +247,17 @@ async fn download_release(
     if release.draft || release.tag_name != tag {
         return Err("GitHub did not return the requested published release.".into());
     }
-    let asset = platform_asset(&release.assets)?;
+    Ok(release)
+}
+
+async fn download_release(
+    client: &octocrab::Octocrab,
+    repository: Repository,
+    tag: &str,
+    asset: &Asset,
+    file: &mut File,
+    progress: &mut impl FnMut(InstallProgress),
+) -> Result<(), String> {
     let size = u64::try_from(asset.size)
         .ok()
         .filter(|size| *size > 0 && *size <= MAX_DOWNLOAD_SIZE)
@@ -241,9 +275,10 @@ async fn download_release(
         .transpose()?;
 
     let url = &asset.browser_download_url;
+    let release_path = format!("/{}/{}/releases/download/{tag}/", repository.owner, repository.name);
     if url.scheme() != "https"
         || url.host_str() != Some("github.com")
-        || !url.path().starts_with("/shadps4-emu/shadPS4/releases/download/")
+        || !url.path().starts_with(&release_path)
     {
         return Err("The archive URL does not belong to the shadPS4 release repository.".into());
     }
@@ -293,10 +328,10 @@ async fn download_release(
             return Err("The archive did not match its SHA-256 checksum.".into());
         }
     }
-    Ok(release)
+    Ok(())
 }
 
-fn platform_asset(assets: &[Asset]) -> Result<&Asset, String> {
+pub(super) fn platform_asset(assets: &[Asset]) -> Result<&Asset, String> {
     let prefixes: &[&str] = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => &["shadps4-linux-sdl-", "shadps4-ubuntu64-", "shadps4-linux-"],
         ("windows", "x86_64") => &["shadps4-win64-sdl-", "shadps4-win64-"],
@@ -394,7 +429,7 @@ mod tests {
     use crate::versions::Versions;
 
     fn build(root: &Path, tag: &str, version_type: VersionType) -> InstalledVersion {
-        let path = root.join(format!("shadps4-{tag}"));
+        let path = root.join(installation_name(tag, version_type.label()));
         fs::create_dir(&path).unwrap();
         fs::write(path.join("marker"), tag).unwrap();
         InstalledVersion {
@@ -409,18 +444,30 @@ mod tests {
 
     #[test]
     fn prerelease_replaces_previous_builds_after_save() {
+        replaces_previous_builds_after_save(VersionType::Prerelease, VersionType::Canary);
+    }
+
+    #[test]
+    fn canary_replaces_previous_builds_after_save() {
+        replaces_previous_builds_after_save(VersionType::Canary, VersionType::Prerelease);
+    }
+
+    fn replaces_previous_builds_after_save(channel: VersionType, other_channel: VersionType) {
         let old_root = tempfile::tempdir().unwrap();
         let new_root = tempfile::tempdir().unwrap();
-        let old = build(old_root.path(), "old", VersionType::Prerelease);
-        let older = build(old_root.path(), "older", VersionType::Prerelease);
+        let old = build(old_root.path(), "old", channel);
+        let older = build(old_root.path(), "older", channel);
+        let other = build(old_root.path(), "other", other_channel);
         let stable = build(old_root.path(), "stable", VersionType::Release);
         let mut versions = Versions::default();
-        versions.installed_version = vec![old.clone(), older.clone(), stable.clone()];
+        versions.installed_version = vec![old.clone(), older.clone(), other.clone(), stable.clone()];
 
         let staging = tempfile::tempdir_in(new_root.path()).unwrap();
-        let mut record = build(staging.path(), "new", VersionType::Prerelease);
+        let mut record = build(staging.path(), "new", channel);
         fs::rename(&record.path, staging.path().join("build")).unwrap();
-        record.path = new_root.path().join("shadps4-new");
+        record.path = new_root
+            .path()
+            .join(installation_name(&record.name, &record.version_type));
 
         let installed = versions.installed_version.clone();
         let result = PreparedInstall {
@@ -447,9 +494,10 @@ mod tests {
 
         assert!(!old.path.exists());
         assert!(!older.path.exists());
+        assert!(other.path.join("marker").is_file());
         assert!(stable.path.join("marker").is_file());
         assert!(record.path.is_dir());
-        assert_eq!(versions.installed_version.len(), 2);
+        assert_eq!(versions.installed_version.len(), 3);
         assert_eq!(versions.default_installation().unwrap().path, record.path);
     }
 }

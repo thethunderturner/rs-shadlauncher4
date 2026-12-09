@@ -80,6 +80,17 @@ impl Launcher {
         self.save_version_change(|versions| versions.set_default(index))
     }
 
+    pub fn fill_canary_codename(&mut self, tag: &str, codename: String) -> io::Result<()> {
+        let Some(index) =
+            self.versions.installed_version.iter().position(|version| {
+                version.is_canary() && version.name == tag && version.codename.is_empty()
+            })
+        else {
+            return Ok(());
+        };
+        self.save_version_change(|versions| versions.installed_version[index].codename = codename)
+    }
+
     fn save_version_change(&mut self, change: impl FnOnce(&mut Versions)) -> io::Result<()> {
         let previous = self.versions.installed_version.clone();
         change(&mut self.versions);

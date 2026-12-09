@@ -1,3 +1,4 @@
+pub mod canary;
 mod install;
 pub mod pre_release;
 
@@ -14,6 +15,10 @@ const REPOSITORY: &str = "shadPS4";
 pub const SHADPS4: Repository = Repository {
     owner: OWNER,
     name: REPOSITORY,
+};
+const SHADPS4_CANARY: Repository = Repository {
+    owner: OWNER,
+    name: "shadPS4-canary",
 };
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -35,8 +40,14 @@ pub struct InstalledVersion {
 }
 
 impl InstalledVersion {
-    pub fn is_prerelease(&self) -> bool {
-        self.version_type == VersionType::Prerelease.label()
+    pub fn is_canary(&self) -> bool {
+        self.version_type == VersionType::Canary.label()
+    }
+
+    fn replaces_channel(&self, other: &Self) -> bool {
+        self.version_type == other.version_type
+            && [VersionType::Prerelease.label(), VersionType::Canary.label()]
+                .contains(&self.version_type.as_str())
     }
 
     pub fn executable(&self) -> io::Result<PathBuf> {
@@ -69,18 +80,36 @@ fn find_executable(directory: &Path) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+#[derive(Clone, Copy)]
 pub enum VersionType {
     Release = 0,
     Prerelease = 1,
     Custom = 2,
+    Canary = 3,
 }
 
 impl VersionType {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Release => "Release",
             Self::Prerelease => "Pre-release",
             Self::Custom => "Custom",
+            Self::Canary => "Canary",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Download {
+    Tagged(String),
+    Canary(Option<String>),
+}
+
+impl Download {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Tagged(tag) => version_label(tag),
+            Self::Canary(_) => VersionType::Canary.label(),
         }
     }
 }
@@ -110,9 +139,7 @@ impl Versions {
 
     pub fn add_installation(&mut self, version: InstalledVersion) {
         let installed = &mut self.installed_version;
-        if version.is_prerelease() {
-            installed.retain(|existing| !existing.is_prerelease());
-        }
+        installed.retain(|existing| !version.replaces_channel(existing));
         let index = installed
             .iter()
             .position(|existing| existing.path == version.path)

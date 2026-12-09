@@ -1,6 +1,4 @@
-use super::{
-    InstalledVersion, SHADPS4, VersionType, github_client, github_runtime, published_releases, version_label,
-};
+use super::{SHADPS4, VersionType, github_client, github_runtime, published_releases, version_label};
 use crate::github::{self, MergedPullRequest};
 use octocrab::Octocrab;
 use octocrab::models::commits::GithubCommitStatus;
@@ -14,13 +12,10 @@ pub struct Comparison {
     pub pull_requests: Result<Vec<MergedPullRequest>, String>,
 }
 
-pub fn check(installed: &InstalledVersion) -> Result<Comparison, String> {
-    if installed.version_type == VersionType::Custom.label() {
-        return Err("Choose an installed GitHub release or pre-release as the default first.".into());
-    }
+pub fn check(installed_tag: &str) -> Result<Comparison, String> {
     github_runtime()?.block_on(async {
         let client = github_client()?;
-        tokio::time::timeout(Duration::from_secs(90), compare(&client, &installed.name))
+        tokio::time::timeout(Duration::from_secs(90), compare(&client, installed_tag))
             .await
             .map_err(|_| "Checking for pre-release updates timed out. Try again.".to_owned())?
     })

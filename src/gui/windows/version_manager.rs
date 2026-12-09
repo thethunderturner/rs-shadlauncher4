@@ -2,8 +2,10 @@ use crate::app::State;
 use crate::config::launcher::Launcher;
 use crate::gui::windows::changelog;
 use crate::gui::windows::progress::{self, Progress};
-use crate::versions::pre_release::{self, Comparison};
-use crate::versions::{InstallProgress, InstalledVersion, PreparedInstall, SHADPS4, Versions, version_label};
+use crate::versions::{
+    Download, InstallProgress, InstalledVersion, PreparedInstall, SHADPS4, VersionType, Versions, canary,
+    pre_release, version_label,
+};
 use eframe::egui;
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 use octocrab::models::commits::GithubCommitStatus;
@@ -14,16 +16,18 @@ pub struct VersionManager {
     pub open: bool,
     refresh: Option<Receiver<Result<Vec<String>, String>>>,
     refresh_error: Option<String>,
-    selected_download: Option<String>,
+    selected_download: Option<Download>,
     install: Option<InstallJob>,
     install_error: Option<String>,
     default_error: Option<String>,
-    pre_release_check: Option<Receiver<Result<Comparison, String>>>,
-    pre_release_result: Option<Result<Comparison, String>>,
+    update_check: Option<(UpdateChannel, Receiver<Result<UpdateComparison, String>>)>,
+    update_result: Option<(UpdateChannel, Result<UpdateComparison, String>)>,
+    canary_codename_lookup: Option<Receiver<(String, String)>>,
+    canary_codename_requested: Option<String>,
 }
 
 struct InstallJob {
-    tag: String,
+    download: Download,
     receiver: Receiver<InstallEvent>,
     progress: Progress,
 }
@@ -33,18 +37,101 @@ enum InstallEvent {
     Finished(Result<PreparedInstall, String>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateChannel {
+    PreRelease,
+    Canary,
+}
+
+impl UpdateChannel {
+    fn title(self) -> &'static str {
+        match self {
+            Self::PreRelease => "Pre-release Updates",
+            Self::Canary => "Canary Updates",
+        }
+    }
+}
+
+enum UpdateComparison {
+    PreRelease(pre_release::Comparison),
+    Canary(canary::Comparison),
+}
+
+impl UpdateComparison {
+    fn download(&self) -> Option<Download> {
+        match self {
+            Self::PreRelease(comparison)
+                if matches!(comparison.status, GithubCommitStatus::Ahead | GithubCommitStatus::Diverged) =>
+            {
+                Some(Download::Tagged(comparison.latest_tag.clone()))
+            }
+            Self::Canary(comparison) if comparison.update_available() => {
+                Some(Download::Canary(Some(comparison.latest.clone())))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl VersionManager {
     pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) {
         self.finish_refresh(&mut state.launcher);
         self.finish_install(ui.ctx(), &mut state.launcher);
-        self.finish_pre_release_check();
+        self.finish_update_check();
+        self.refresh_canary_codename(ui.ctx(), &mut state.launcher);
         if self.open {
             self.show_manager(ui, state);
         }
         if let Some(job) = &self.install {
             progress::show(ui.ctx(), &job.progress);
         }
-        self.show_pre_release_result(ui.ctx(), &state.launcher.version_path);
+        self.show_update_result(ui.ctx(), &state.launcher.version_path);
+    }
+
+    fn refresh_canary_codename(&mut self, ctx: &egui::Context, launcher: &mut Launcher) {
+        if let Some(receiver) = &self.canary_codename_lookup {
+            match receiver.try_recv() {
+                Ok((tag, codename)) => {
+                    if let Err(error) = launcher.fill_canary_codename(&tag, codename) {
+                        eprintln!("Could not save the Canary commit: {error}");
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.canary_codename_lookup = None;
+        }
+        if !self.open {
+            self.canary_codename_requested = None;
+            return;
+        }
+        let Some(version) = launcher
+            .versions
+            .installed_version
+            .iter()
+            .find(|version| version.is_canary() && version.codename.is_empty())
+        else {
+            return;
+        };
+        if self.canary_codename_requested.as_deref() == Some(version.name.as_str()) {
+            return;
+        }
+        let tag = version.name.clone();
+        self.canary_codename_requested = Some(tag.clone());
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        match std::thread::Builder::new()
+            .name("canary-codename".into())
+            .spawn(move || {
+                if let Some(codename) = canary::installed_codename(&tag) {
+                    let _ = sender.send((tag, codename));
+                }
+                drop(sender);
+                ctx.request_repaint();
+            }) {
+            Ok(_) => self.canary_codename_lookup = Some(receiver),
+            Err(error) => eprintln!("Could not start the Canary commit lookup: {error}"),
+        }
     }
 
     fn show_manager(&mut self, ui: &mut egui::Ui, state: &mut State) {
@@ -53,12 +140,13 @@ impl VersionManager {
         let mut install_clicked = None;
         let mut default_clicked = None;
         let installing = self.install.is_some();
-        let mut check_clicked = false;
-        let checking = self.pre_release_check.is_some();
+        let mut check_clicked = None;
+        let checking_channel = self.update_check.as_ref().map(|(channel, _)| *channel);
+        let checking = checking_channel.is_some();
         egui::Window::new("Version Manager")
             .id(egui::Id::unique("version_manager"))
             .open(&mut self.open)
-            .default_size(egui::vec2(820.0, 540.0))
+            .default_size(egui::vec2(884.0, 540.0))
             .collapsible(false)
             .show(ui.ctx(), |ui| {
                 ui.label(egui::RichText::new("Installed Versions directory").strong());
@@ -89,7 +177,7 @@ impl VersionManager {
 
                 StripBuilder::new(ui)
                     .size(Size::remainder().at_least(150.0))
-                    .size(Size::exact(260.0))
+                    .size(Size::exact(324.0))
                     .clip(true)
                     .horizontal(|mut strip| {
                         strip.cell(|ui| {
@@ -129,7 +217,7 @@ impl VersionManager {
                                 .size(Size::exact(30.0)) // refresh button
                                 .size(Size::remainder()) // list
                                 .size(Size::exact(56.0)) // checkboxes
-                                .size(Size::exact(32.0)) // bottom button
+                                .size(Size::exact(60.0)) // update buttons
                                 .clip(true)
                                 .vertical(|mut strip| {
                                     strip.cell(|ui| {
@@ -158,7 +246,7 @@ impl VersionManager {
                                                 ui,
                                                 &state.launcher.versions.cache,
                                                 &mut self.selected_download,
-                                                !installing,
+                                                !installing && !checking,
                                             );
                                         });
                                     });
@@ -175,19 +263,21 @@ impl VersionManager {
                                     });
                                     strip.cell(|ui| {
                                         ui.add_space(6.0);
-                                        check_clicked = ui
-                                            .add_enabled_ui(!checking, |ui| {
-                                                full_width_button(
-                                                    ui,
-                                                    if checking {
-                                                        "Checking for Updates"
-                                                    } else {
-                                                        "Check for Pre-release Updates"
-                                                    },
-                                                )
-                                            })
-                                            .inner
-                                            .clicked();
+                                        ui.add_enabled_ui(!checking && !installing, |ui| {
+                                            for (channel, label) in [
+                                                (UpdateChannel::PreRelease, "Check for Pre-release Updates"),
+                                                (UpdateChannel::Canary, "Check for Canary Updates"),
+                                            ] {
+                                                let label = if checking_channel == Some(channel) {
+                                                    "Checking…"
+                                                } else {
+                                                    label
+                                                };
+                                                if full_width_button(ui, label).clicked() {
+                                                    check_clicked = Some(channel);
+                                                }
+                                            }
+                                        });
                                     });
                                 });
                         });
@@ -204,64 +294,80 @@ impl VersionManager {
                 .map(|error| format!("Could not save the default version: {error}"));
             ui.ctx().request_repaint();
         }
-        if let Some(tag) = install_clicked {
-            self.start_install(ui.ctx(), tag, state.launcher.version_path.clone());
-        }
-        if check_clicked {
-            self.start_pre_release_check(ui.ctx(), state.launcher.versions.default_installation());
+        if let Some(download) = install_clicked {
+            self.start_install(ui.ctx(), download, state.launcher.version_path.clone());
+        } else if let Some(channel) = check_clicked {
+            self.start_update_check(ui.ctx(), channel, &state.launcher.versions);
         }
     }
 
-    fn start_pre_release_check(&mut self, ctx: &egui::Context, installed: Option<&InstalledVersion>) {
-        let Some(installed) = installed.cloned() else {
-            self.pre_release_result = Some(Err("Choose a default shadPS4 installation first.".into()));
-            return;
-        };
-        self.pre_release_result = None;
+    fn start_update_check(&mut self, ctx: &egui::Context, channel: UpdateChannel, versions: &Versions) {
+        let installed = match channel {
+            UpdateChannel::PreRelease => versions
+                .installed_version
+                .iter()
+                .find(|version| version.version_type == VersionType::Prerelease.label()),
+            UpdateChannel::Canary => versions
+                .installed_version
+                .iter()
+                .find(|version| version.is_canary()),
+        }
+        .map(|version| version.name.clone());
+        self.update_result = None;
         let (sender, receiver) = mpsc::channel();
         let worker_ctx = ctx.clone();
         match std::thread::Builder::new()
-            .name("pre-release-check".into())
+            .name("emulator-update-check".into())
             .spawn(move || {
-                let _ = sender.send(pre_release::check(&installed));
+                let result = match channel {
+                    UpdateChannel::PreRelease => installed
+                        .as_deref()
+                        .ok_or_else(|| {
+                            "No Pre-release build is installed. Download Pre-release from the version list."
+                                .to_owned()
+                        })
+                        .and_then(pre_release::check)
+                        .map(UpdateComparison::PreRelease),
+                    UpdateChannel::Canary => canary::check(installed).map(UpdateComparison::Canary),
+                };
+                let _ = sender.send(result);
                 worker_ctx.request_repaint();
             }) {
-            Ok(_) => self.pre_release_check = Some(receiver),
+            Ok(_) => self.update_check = Some((channel, receiver)),
             Err(error) => {
-                self.pre_release_result = Some(Err(format!("Could not start the update check: {error}")));
+                self.update_result =
+                    Some((channel, Err(format!("Could not start the update check: {error}"))));
             }
         }
         ctx.request_repaint();
     }
 
-    fn finish_pre_release_check(&mut self) {
-        let Some(receiver) = &self.pre_release_check else {
+    fn finish_update_check(&mut self) {
+        let Some((channel, receiver)) = &self.update_check else {
             return;
         };
         let result = match receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("The pre-release check stopped before completing.".into()),
+            Err(TryRecvError::Disconnected) => Err("The update check stopped before completing.".into()),
         };
-        self.pre_release_check = None;
-        self.pre_release_result = Some(result);
+        self.update_result = Some((*channel, result));
+        self.update_check = None;
     }
 
-    fn show_pre_release_result(&mut self, ctx: &egui::Context, directory: &std::path::Path) {
-        let Some(result) = &self.pre_release_result else {
+    fn show_update_result(&mut self, ctx: &egui::Context, directory: &std::path::Path) {
+        let Some((channel, result)) = &self.update_result else {
             return;
         };
-        let update_tag = result
-            .as_ref()
-            .ok()
-            .filter(|comparison| {
-                matches!(comparison.status, GithubCommitStatus::Ahead | GithubCommitStatus::Diverged)
-            })
-            .map(|comparison| &comparison.latest_tag);
+        let download = result.as_ref().ok().and_then(UpdateComparison::download);
+        let action = match result {
+            Ok(UpdateComparison::Canary(comparison)) if comparison.installed.is_none() => "Install",
+            _ => "Update",
+        };
         let mut open = true;
         let mut cancel = false;
         let mut update = false;
-        egui::Window::new("Pre-release Updates")
+        egui::Window::new(channel.title())
             .open(&mut open)
             .default_pos(ctx.content_rect().center())
             .pivot(egui::Align2::CENTER_CENTER)
@@ -271,7 +377,10 @@ impl VersionManager {
             .collapsible(false)
             .show(ctx, |ui| {
                 match result {
-                    Ok(comparison) => show_pre_release_comparison(ui, comparison),
+                    Ok(UpdateComparison::PreRelease(comparison)) => {
+                        show_pre_release_comparison(ui, comparison)
+                    }
+                    Ok(UpdateComparison::Canary(comparison)) => show_canary_comparison(ui, comparison),
                     Err(error) => {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
@@ -280,31 +389,28 @@ impl VersionManager {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     cancel = ui.button("Cancel").clicked();
                     update = ui
-                        .add_enabled(
-                            update_tag.is_some() && self.install.is_none(),
-                            egui::Button::new("Update"),
-                        )
+                        .add_enabled(download.is_some() && self.install.is_none(), egui::Button::new(action))
                         .clicked();
                 });
             });
-        if update && let Some(tag) = update_tag.cloned() {
-            self.pre_release_result = None;
+        if update && let Some(download) = download {
             self.open = true;
-            self.start_install(ctx, tag, directory.to_owned());
+            self.start_install(ctx, download, directory.to_owned());
         } else if !open || cancel {
-            self.pre_release_result = None;
+            self.update_result = None;
         }
     }
 
-    fn start_install(&mut self, ctx: &egui::Context, tag: String, directory: std::path::PathBuf) {
+    fn start_install(&mut self, ctx: &egui::Context, download: Download, directory: std::path::PathBuf) {
         self.install_error = None;
+        self.update_result = None;
         let (sender, receiver) = mpsc::channel();
         let worker_ctx = ctx.clone();
-        let worker_tag = tag.clone();
+        let worker_download = download.clone();
         match std::thread::Builder::new()
             .name("shadps4-install".into())
             .spawn(move || {
-                let result = PreparedInstall::download(worker_tag, &directory, |progress| {
+                let result = PreparedInstall::download(worker_download, &directory, |progress| {
                     let _ = sender.send(InstallEvent::Progress(progress));
                     worker_ctx.request_repaint();
                 });
@@ -316,9 +422,9 @@ impl VersionManager {
                     progress: Progress {
                         title: "Installing shadPS4".into(),
                         fraction: None,
-                        message: format!("Preparing {}…", version_label(&tag)),
+                        message: format!("Preparing {}…", download.label()),
                     },
-                    tag,
+                    download,
                     receiver,
                 });
             }
@@ -383,7 +489,7 @@ impl VersionManager {
     }
 }
 
-fn show_pre_release_comparison(ui: &mut egui::Ui, comparison: &Comparison) {
+fn show_pre_release_comparison(ui: &mut egui::Ui, comparison: &pre_release::Comparison) {
     let message = match comparison.status {
         GithubCommitStatus::Identical => "You’re on the latest pre-release commit.",
         GithubCommitStatus::Ahead => "A newer shadPS4 pre-release is available.",
@@ -415,9 +521,28 @@ fn show_pre_release_comparison(ui: &mut egui::Ui, comparison: &Comparison) {
     changelog::show_table(ui, SHADPS4, comparison.pull_requests.as_deref());
 }
 
+fn show_canary_comparison(ui: &mut egui::Ui, comparison: &canary::Comparison) {
+    let message = match comparison.installed.as_deref() {
+        None => "Canary is available to install.",
+        Some(_) if comparison.update_available() => "A newer shadPS4 Canary build is available.",
+        Some(installed) if installed == comparison.latest => "You already have the latest Canary build.",
+        Some(_) => "Your installed build is ahead of the latest published Canary.",
+    };
+    ui.label(message);
+
+    egui::Grid::new("canary_builds").show(ui, |ui| {
+        ui.label("Installed build");
+        ui.label(comparison.installed.as_deref().unwrap_or("None"));
+        ui.end_row();
+        ui.label("Latest Canary");
+        ui.hyperlink_to(&comparison.latest, comparison.release_url());
+        ui.end_row();
+    });
+}
+
 impl InstallJob {
     fn update_progress(&mut self, progress: InstallProgress) {
-        let version = version_label(&self.tag);
+        let version = self.download.label();
         match progress {
             InstallProgress::Downloading { received, total } => {
                 const MIB: f64 = 1024.0 * 1024.0;
@@ -502,9 +627,14 @@ fn installed_versions(ui: &mut egui::Ui, versions: &[InstalledVersion]) -> Optio
 fn download_versions(
     ui: &mut egui::Ui,
     tags: &[String],
-    selected: &mut Option<String>,
+    selected: &mut Option<Download>,
     can_install: bool,
-) -> Option<String> {
+) -> Option<Download> {
+    let canary_row = tags
+        .iter()
+        .position(|tag| version_label(tag) == VersionType::Prerelease.label())
+        .map_or(0, |row| row + 1);
+    let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
     let mut install = None;
     version_table(ui, "download_versions_list")
         .sense(egui::Sense::click())
@@ -515,16 +645,33 @@ fn download_versions(
             });
         })
         .body(|body| {
-            body.rows(22.0, tags.len(), |mut row| {
-                let tag = &tags[row.index()];
-                row.set_selected(selected.as_deref() == Some(tag.as_str()));
-                row.col(|ui| version_cell(ui, version_label(tag), tag));
+            body.rows(22.0, tags.len() + 1, |mut row| {
+                let index = row.index();
+                let tag = if index == canary_row {
+                    None
+                } else {
+                    Some(&tags[index - usize::from(index > canary_row)])
+                };
+                row.set_selected(match selected.as_ref() {
+                    Some(Download::Tagged(selected)) => tag == Some(selected),
+                    Some(Download::Canary(_)) => tag.is_none(),
+                    None => false,
+                });
+                row.col(|ui| match tag {
+                    Some(tag) => version_cell(ui, version_label(tag), tag),
+                    None => {
+                        version_cell(ui, VersionType::Canary.label(), "Latest official shadPS4 Canary build")
+                    }
+                });
                 let response = row.response();
-                if response.clicked() {
-                    selected.replace(tag.clone());
-                }
-                if can_install && response.double_clicked() {
-                    install = Some(tag.clone());
+                let activate =
+                    can_install && (response.double_clicked() || (response.has_focus() && enter_pressed));
+                if activate || response.clicked() {
+                    let download = tag.cloned().map_or(Download::Canary(None), Download::Tagged);
+                    if activate {
+                        install = Some(download.clone());
+                    }
+                    selected.replace(download);
                 }
             });
         });
