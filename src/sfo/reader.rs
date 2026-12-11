@@ -2,7 +2,7 @@ use crate::sfo::internal::data_table::{SfoDataTable, read_data_table};
 use crate::sfo::internal::header::read_header;
 use crate::sfo::internal::index_table::read_index;
 use crate::sfo::internal::key_table::read_key_table;
-use std::io::Cursor;
+use std::io::{Cursor, Error, ErrorKind};
 use std::path::Path;
 
 #[derive(Debug)]
@@ -25,15 +25,35 @@ pub struct Sfo {
        Data table Stores the actual values like "Bloodborne", "01.09"
 */
 pub fn read_sfo(path: &Path) -> std::io::Result<Sfo> {
-    let mut f = Cursor::new(std::fs::read(path)?);
+    parse_sfo(&std::fs::read(path)?)
+}
 
+pub fn parse_sfo(bytes: &[u8]) -> std::io::Result<Sfo> {
+    let mut f = Cursor::new(bytes);
     // Read header
     let header = read_header(&mut f)?;
+    let key_start = header.key_table_offset as usize;
+    let data_start = header.data_table_offset as usize;
+    if header.magic != *b"\0PSF"
+        || 20 + u64::from(header.index_table_entries) * 16 > key_start as u64
+        || key_start > data_start
+        || data_start > bytes.len()
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "Invalid SFO table offsets"));
+    }
 
     // Read index table
     let index_table = read_index(&mut f, header.index_table_entries)?;
+    if index_table.entries.iter().any(|entry| {
+        entry.param_len > entry.param_max_len
+            || u64::from(entry.data_offset) + u64::from(entry.param_max_len)
+                > (bytes.len() - data_start) as u64
+    }) {
+        return Err(Error::new(ErrorKind::InvalidData, "Invalid SFO data entry"));
+    }
 
     // Read key table
+    f.set_position(key_start as u64);
     let key_table = read_key_table(&mut f, header.key_table_offset, header.data_table_offset)?;
 
     // Read data table
