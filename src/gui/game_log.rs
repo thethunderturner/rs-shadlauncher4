@@ -37,6 +37,10 @@ impl GameLog {
         self.active.is_some()
     }
 
+    pub(crate) fn active_version_path(&self) -> Option<&std::path::Path> {
+        self.active.as_ref().map(|game| game.version.path.as_path())
+    }
+
     pub fn can_resume(&self) -> bool {
         self.active
             .as_ref()

@@ -206,13 +206,51 @@ fn stage_previous_builds(
     Ok(())
 }
 
-fn installation_name(tag: &str, version_type: &str) -> String {
+pub fn installation_name(tag: &str, version_type: &str) -> String {
     let prefix = if version_type == VersionType::Canary.label() {
         "shadps4_"
     } else {
         "shadps4-"
     };
     format!("{prefix}{tag}")
+}
+
+pub fn stage_removal(installed: &[InstalledVersion], index: usize) -> io::Result<Option<(PathBuf, TempDir)>> {
+    let Some(path) = removable_directory(installed, index)? else {
+        return Ok(None);
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("The installation has no parent directory"))?;
+    let staged = tempfile::Builder::new()
+        .prefix(".shadps4-removed-")
+        .tempdir_in(parent)?;
+    fs::rename(&path, staged.path().join("build"))?;
+    Ok(Some((path, staged)))
+}
+
+pub fn removable_directory(installed: &[InstalledVersion], index: usize) -> io::Result<Option<PathBuf>> {
+    let version = &installed[index];
+    if !version.has_managed_directory() {
+        return Ok(None);
+    }
+
+    let path: PathBuf = version.path.components().collect();
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let path = path.canonicalize()?;
+    let shared = installed.iter().enumerate().any(|(other_index, other)| {
+        other_index != index
+            && other
+                .path
+                .canonicalize()
+                .is_ok_and(|other_path| path.starts_with(&other_path) || other_path.starts_with(&path))
+    });
+    Ok((!shared).then_some(path))
 }
 
 fn destination_exists(path: &Path) -> Result<bool, String> {
@@ -224,7 +262,7 @@ fn destination_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
-pub(super) async fn tagged_release(
+pub async fn tagged_release(
     client: &octocrab::Octocrab,
     repository: Repository,
     tag: &str,
@@ -450,6 +488,25 @@ mod tests {
     #[test]
     fn canary_replaces_previous_builds_after_save() {
         replaces_previous_builds_after_save(VersionType::Canary, VersionType::Prerelease);
+    }
+
+    #[test]
+    fn removing_an_installation_preserves_files_used_by_another_version() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = build(root.path(), "canary-31", VersionType::Canary);
+        let mut custom = managed.clone();
+        custom.name = "Custom executable".into();
+        custom.path = managed.path.join("marker");
+        custom.version_type = VersionType::Custom.label().into();
+        let installed = [managed, custom];
+
+        assert!(stage_removal(&installed, 0).unwrap().is_none());
+        assert!(stage_removal(&installed, 1).unwrap().is_none());
+        assert!(installed[1].path.is_file());
+
+        let (original, staged) = stage_removal(&installed[..1], 0).unwrap().unwrap();
+        assert!(!original.exists());
+        assert!(staged.path().join("build/marker").is_file());
     }
 
     fn replaces_previous_builds_after_save(channel: VersionType, other_channel: VersionType) {

@@ -208,7 +208,7 @@ impl UpdateWindow {
                 Phase::Checking => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Checking for updates…");
+                        ui.label("Checking for updates");
                     });
                 }
                 Phase::Downloading => {
@@ -221,7 +221,7 @@ impl UpdateWindow {
                 Phase::Installing => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Preparing installation and restart…");
+                        ui.label("Preparing installation and restart");
                     });
                 }
                 Phase::Idle => {}

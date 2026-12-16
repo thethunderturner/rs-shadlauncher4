@@ -4,6 +4,7 @@ pub mod pre_release;
 
 use crate::github::{Repository, github_client, github_runtime};
 pub use install::{InstallProgress, PreparedInstall};
+pub use install::{removable_directory, stage_removal};
 use octocrab::models::repos::Release;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -42,6 +43,18 @@ pub struct InstalledVersion {
 impl InstalledVersion {
     pub fn is_canary(&self) -> bool {
         self.version_type == VersionType::Canary.label()
+    }
+
+    pub fn same_installation(&self, other: &Self) -> bool {
+        self.path == other.path && self.name == other.name && self.version_type == other.version_type
+    }
+
+    pub fn has_managed_directory(&self) -> bool {
+        [VersionType::Release, VersionType::Prerelease, VersionType::Canary]
+            .iter()
+            .any(|kind| self.version_type == kind.label())
+            && self.path.file_name().and_then(|name| name.to_str())
+                == Some(install::installation_name(&self.name, &self.version_type).as_str())
     }
 
     fn replaces_channel(&self, other: &Self) -> bool {

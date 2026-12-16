@@ -159,7 +159,8 @@ impl Toolbar {
             });
         });
         self.title_updates_window.show(ui);
-        self.version_manager.show(ui, state);
+        self.version_manager
+            .show(ui, state, game_log.active_version_path());
         self.settings.window.show(ui, state, false);
         let scanned_titles = state.scan.show(ui);
         let updated_titles = state.compatibility.show(ui);

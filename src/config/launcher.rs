@@ -1,6 +1,6 @@
 use crate::config::storage::user_directory;
 use crate::library::folders::Folder;
-use crate::versions::{PreparedInstall, Versions};
+use crate::versions::{PreparedInstall, Versions, stage_removal};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::{
@@ -78,6 +78,44 @@ impl Launcher {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Installed version no longer exists"));
         }
         self.save_version_change(|versions| versions.set_default(index))
+    }
+
+    pub(crate) fn remove_version(
+        &mut self,
+        index: usize,
+        remove_files: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        if index >= self.versions.installed_version.len() {
+            return Err("The selected version is no longer installed.".into());
+        }
+        let staged = if remove_files {
+            stage_removal(&self.versions.installed_version, index)
+                .map_err(|error| format!("Could not move the installation folder: {error}"))?
+        } else {
+            None
+        };
+
+        if let Err(error) = self.save_version_change(|versions| {
+            let removed = versions.installed_version.remove(index);
+            if removed.default && versions.default_installation().is_none() {
+                versions.set_default(0);
+            }
+        }) {
+            let mut message = format!("Could not save the installed versions: {error}");
+            if let Some((original, staged)) = staged
+                && let Err(rollback) = fs::rename(staged.path().join("build"), &original)
+            {
+                let backup = staged.keep().join("build");
+                message.push_str(&format!(
+                    ". Restore {} from {}: {rollback}",
+                    original.display(),
+                    backup.display()
+                ));
+            }
+            return Err(message);
+        }
+
+        Ok(staged.map(|(_, directory)| directory.keep()))
     }
 
     pub fn fill_canary_codename(&mut self, tag: &str, codename: String) -> io::Result<()> {

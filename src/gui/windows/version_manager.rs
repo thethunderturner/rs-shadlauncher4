@@ -4,11 +4,12 @@ use crate::gui::windows::changelog;
 use crate::gui::windows::progress::{self, Progress};
 use crate::versions::{
     Download, InstallProgress, InstalledVersion, PreparedInstall, SHADPS4, VersionType, Versions, canary,
-    pre_release, version_label,
+    pre_release, removable_directory, version_label,
 };
 use eframe::egui;
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 use octocrab::models::commits::GithubCommitStatus;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[derive(Default)]
@@ -17,6 +18,10 @@ pub struct VersionManager {
     refresh: Option<Receiver<Result<Vec<String>, String>>>,
     refresh_error: Option<String>,
     selected_download: Option<Download>,
+    selected_installed: Option<InstalledVersion>,
+    delete_confirmation: Option<(InstalledVersion, bool)>,
+    delete_cleanup: Option<Receiver<Result<(), String>>>,
+    delete_error: Option<String>,
     install: Option<InstallJob>,
     install_error: Option<String>,
     default_error: Option<String>,
@@ -74,18 +79,112 @@ impl UpdateComparison {
 }
 
 impl VersionManager {
-    pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) {
+    pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State, active_version: Option<&Path>) {
         self.finish_refresh(&mut state.launcher);
         self.finish_install(ui.ctx(), &mut state.launcher);
+        self.finish_delete();
         self.finish_update_check();
         self.refresh_canary_codename(ui.ctx(), &mut state.launcher);
         if self.open {
-            self.show_manager(ui, state);
+            self.show_manager(ui, state, active_version);
         }
         if let Some(job) = &self.install {
             progress::show(ui.ctx(), &job.progress);
         }
         self.show_update_result(ui.ctx(), &state.launcher.version_path);
+        self.confirm_delete(ui.ctx(), &mut state.launcher, active_version);
+    }
+
+    fn confirm_delete(
+        &mut self,
+        ctx: &egui::Context,
+        launcher: &mut Launcher,
+        active_version: Option<&Path>,
+    ) {
+        let Some((target, remove_files)) = &self.delete_confirmation else {
+            return;
+        };
+        let remove_files = *remove_files;
+        let index = launcher
+            .versions
+            .installed_version
+            .iter()
+            .position(|version| version.same_installation(target));
+        let in_use = active_version == Some(target.path.as_path());
+        let dialog = egui::Modal::new(egui::Id::unique("delete_installed_version")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("Delete installed version?");
+            ui.strong(&target.name);
+            if remove_files {
+                ui.label("This deletes the installation folder and its contents.");
+            } else {
+                ui.label("This removes the version from the launcher and keeps its files on disk.");
+            }
+            if in_use {
+                ui.label("Stop the running game before deleting this version.");
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let delete = ui
+                    .add_enabled(index.is_some() && !in_use, egui::Button::new("Delete version"))
+                    .clicked();
+                let cancel = ui.button("Cancel").clicked();
+                (delete, cancel)
+            })
+            .inner
+        });
+        let (delete, cancel) = dialog.inner;
+        if delete && let Some(index) = index {
+            self.delete_confirmation = None;
+            match launcher.remove_version(index, remove_files) {
+                Ok(folder) => {
+                    self.selected_installed = None;
+                    self.update_result = None;
+                    if let Some(folder) = folder {
+                        self.clean_deleted_files(ctx, folder);
+                    }
+                }
+                Err(error) => self.delete_error = Some(error),
+            }
+            ctx.request_repaint();
+        } else if cancel || dialog.should_close() {
+            self.delete_confirmation = None;
+        }
+    }
+
+    fn clean_deleted_files(&mut self, ctx: &egui::Context, folder: PathBuf) {
+        let (sender, receiver) = mpsc::channel();
+        let worker_ctx = ctx.clone();
+        let staged = folder.clone();
+        match std::thread::Builder::new()
+            .name("remove-shadps4-version".into())
+            .spawn(move || {
+                let result = std::fs::remove_dir_all(&staged).map_err(|error| {
+                    format!("Could not delete the remaining files at {}: {error}", staged.display())
+                });
+                let _ = sender.send(result);
+                worker_ctx.request_repaint();
+            }) {
+            Ok(_) => self.delete_cleanup = Some(receiver),
+            Err(error) => {
+                self.delete_error =
+                    Some(format!("Could not delete the remaining files at {}: {error}", folder.display()))
+            }
+        }
+    }
+
+    fn finish_delete(&mut self) {
+        let Some(receiver) = &self.delete_cleanup else {
+            return;
+        };
+        self.delete_error = match receiver.try_recv() {
+            Ok(result) => result.err(),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Some("Deleting the installation files was interrupted.".into())
+            }
+        };
+        self.delete_cleanup = None;
     }
 
     fn refresh_canary_codename(&mut self, ctx: &egui::Context, launcher: &mut Launcher) {
@@ -134,7 +233,7 @@ impl VersionManager {
         }
     }
 
-    fn show_manager(&mut self, ui: &mut egui::Ui, state: &mut State) {
+    fn show_manager(&mut self, ui: &mut egui::Ui, state: &mut State, active_version: Option<&Path>) {
         let mut refresh_clicked = false;
         let refreshing = self.refresh.is_some();
         let mut install_clicked = None;
@@ -143,6 +242,7 @@ impl VersionManager {
         let mut check_clicked = None;
         let checking_channel = self.update_check.as_ref().map(|(channel, _)| *channel);
         let checking = checking_channel.is_some();
+        let mut delete_clicked = false;
         egui::Window::new("Version Manager")
             .id(egui::Id::unique("version_manager"))
             .open(&mut self.open)
@@ -195,9 +295,13 @@ impl VersionManager {
                                             if let Some(error) = &self.default_error {
                                                 ui.colored_label(ui.visuals().error_fg_color, error);
                                             }
+                                            if let Some(error) = &self.delete_error {
+                                                ui.colored_label(ui.visuals().error_fg_color, error);
+                                            }
                                             default_clicked = installed_versions(
                                                 ui,
                                                 &state.launcher.versions.installed_version,
+                                                &mut self.selected_installed,
                                             );
                                         })
                                     });
@@ -205,7 +309,39 @@ impl VersionManager {
                                         ui.add_space(6.0);
                                         ui.columns(3, |columns| {
                                             full_width_button(&mut columns[0], "Add Custom");
-                                            full_width_button(&mut columns[1], "Delete");
+                                            let selected =
+                                                self.selected_installed.as_ref().filter(|selected| {
+                                                    state
+                                                        .launcher
+                                                        .versions
+                                                        .installed_version
+                                                        .iter()
+                                                        .any(|version| version.same_installation(selected))
+                                                });
+                                            let reason = match selected {
+                                                _ if self.delete_cleanup.is_some() => {
+                                                    Some("Deleting installation files")
+                                                }
+                                                _ if installing || checking => {
+                                                    Some("Wait for the current operation to finish.")
+                                                }
+                                                None => Some("Select an installed version first."),
+                                                Some(version)
+                                                    if active_version == Some(version.path.as_path()) =>
+                                                {
+                                                    Some(
+                                                        "Stop the running game before deleting this version.",
+                                                    )
+                                                }
+                                                Some(_) => None,
+                                            };
+                                            delete_clicked = columns[1]
+                                                .add_enabled_ui(reason.is_none(), |ui| {
+                                                    full_width_button(ui, "Delete")
+                                                })
+                                                .inner
+                                                .on_disabled_hover_text(reason.unwrap_or_default())
+                                                .clicked();
                                             full_width_button(&mut columns[2], "Refresh List");
                                         });
                                     });
@@ -269,7 +405,7 @@ impl VersionManager {
                                                 (UpdateChannel::Canary, "Check for Canary Updates"),
                                             ] {
                                                 let label = if checking_channel == Some(channel) {
-                                                    "Checking…"
+                                                    "Checking"
                                                 } else {
                                                     label
                                                 };
@@ -293,6 +429,22 @@ impl VersionManager {
                 .err()
                 .map(|error| format!("Could not save the default version: {error}"));
             ui.ctx().request_repaint();
+        }
+        if delete_clicked && let Some(target) = &self.selected_installed {
+            self.delete_error = None;
+            let installed = &state.launcher.versions.installed_version;
+            if let Some(index) = installed
+                .iter()
+                .position(|version| version.same_installation(target))
+            {
+                match removable_directory(installed, index) {
+                    Ok(directory) => self.delete_confirmation = Some((target.clone(), directory.is_some())),
+                    Err(error) => {
+                        self.delete_error =
+                            Some(format!("Could not inspect the installation folder: {error}"))
+                    }
+                }
+            }
         }
         if let Some(download) = install_clicked {
             self.start_install(ui.ctx(), download, state.launcher.version_path.clone());
@@ -422,7 +574,7 @@ impl VersionManager {
                     progress: Progress {
                         title: "Installing shadPS4".into(),
                         fraction: None,
-                        message: format!("Preparing {}…", download.label()),
+                        message: format!("Preparing {}", download.label()),
                     },
                     download,
                     receiver,
@@ -555,7 +707,7 @@ impl InstallJob {
             }
             InstallProgress::Extracting => {
                 self.progress.fraction = None;
-                self.progress.message = format!("Extracting {version}…");
+                self.progress.message = format!("Extracting {version}");
             }
         }
     }
@@ -571,11 +723,16 @@ fn list_frame(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-fn installed_versions(ui: &mut egui::Ui, versions: &[InstalledVersion]) -> Option<usize> {
+fn installed_versions(
+    ui: &mut egui::Ui,
+    versions: &[InstalledVersion],
+    selected: &mut Option<InstalledVersion>,
+) -> Option<usize> {
     let default_width = 48.0;
     let width = (ui.available_width() - default_width).max(0.0);
     let mut choice = None;
     version_table(ui, "installed_versions_list")
+        .sense(egui::Sense::click())
         .column(Column::exact(default_width).clip(true))
         .column(Column::exact(width * 0.17).clip(true))
         .column(Column::exact(width * 0.27).clip(true))
@@ -597,6 +754,11 @@ fn installed_versions(ui: &mut egui::Ui, versions: &[InstalledVersion]) -> Optio
             body.rows(22.0, versions.len(), |mut row| {
                 let index = row.index();
                 let version = &versions[index];
+                row.set_selected(
+                    selected
+                        .as_ref()
+                        .is_some_and(|selected| version.same_installation(selected)),
+                );
                 row.col(|ui| {
                     let mut checked = version.default;
                     let response =
@@ -619,6 +781,9 @@ fn installed_versions(ui: &mut egui::Ui, versions: &[InstalledVersion]) -> Optio
                 }
                 let path = version.path.to_string_lossy();
                 row.col(|ui| version_cell(ui, &path, &path));
+                if row.response().clicked() {
+                    *selected = Some(version.clone());
+                }
             });
         });
     choice
