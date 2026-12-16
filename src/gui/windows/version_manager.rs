@@ -19,6 +19,7 @@ pub struct VersionManager {
     refresh_error: Option<String>,
     selected_download: Option<Download>,
     selected_installed: Option<InstalledVersion>,
+    custom_build: Option<CustomBuildDialog>,
     delete_confirmation: Option<(InstalledVersion, bool)>,
     delete_cleanup: Option<Receiver<Result<(), String>>>,
     delete_error: Option<String>,
@@ -29,6 +30,13 @@ pub struct VersionManager {
     update_result: Option<(UpdateChannel, Result<UpdateComparison, String>)>,
     canary_codename_lookup: Option<Receiver<(String, String)>>,
     canary_codename_requested: Option<String>,
+}
+
+#[derive(Default)]
+struct CustomBuildDialog {
+    name: String,
+    path: String,
+    error: Option<String>,
 }
 
 struct InstallJob {
@@ -87,12 +95,78 @@ impl VersionManager {
         self.refresh_canary_codename(ui.ctx(), &mut state.launcher);
         if self.open {
             self.show_manager(ui, state, active_version);
+            self.show_custom_build(ui.ctx(), &mut state.launcher);
         }
         if let Some(job) = &self.install {
             progress::show(ui.ctx(), &job.progress);
         }
         self.show_update_result(ui.ctx(), &state.launcher.version_path);
         self.confirm_delete(ui.ctx(), &mut state.launcher, active_version);
+    }
+
+    fn show_custom_build(&mut self, ctx: &egui::Context, launcher: &mut Launcher) {
+        let Some(form) = &mut self.custom_build else {
+            return;
+        };
+        let dialog = egui::Modal::new(egui::Id::unique("add_custom_build")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Add Custom Build");
+            ui.add_space(8.0);
+            let name = ui.label("Name");
+            let input = ui
+                .add(egui::TextEdit::singleline(&mut form.name).desired_width(f32::INFINITY))
+                .labelled_by(name.id);
+            if input.changed() {
+                form.error = None;
+            }
+            let path = ui.label("Path");
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Browse").clicked()
+                        && let Some(file) = rfd::FileDialog::new()
+                            .set_title("Select shadPS4 executable")
+                            .pick_file()
+                    {
+                        form.path = file.to_string_lossy().into_owned();
+                        form.error = None;
+                    }
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut form.path)
+                                .hint_text("Path to the shadPS4 executable")
+                                .desired_width(f32::INFINITY),
+                        )
+                        .labelled_by(path.id)
+                        .changed()
+                    {
+                        form.error = None;
+                    }
+                });
+            });
+            if let Some(error) = &form.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ready = !form.name.trim().is_empty() && !form.path.trim().is_empty();
+                let add = ui.add_enabled(ready, egui::Button::new("Add Build")).clicked();
+                (add, ui.button("Cancel").clicked())
+            })
+            .inner
+        });
+        let (add, cancel) = dialog.inner;
+        if add {
+            match launcher.add_custom_build(&form.name, &form.path) {
+                Ok(()) => {
+                    self.selected_installed = launcher.versions.default_installation().cloned();
+                    self.custom_build = None;
+                    self.default_error = None;
+                }
+                Err(error) => form.error = Some(error),
+            }
+        } else if cancel || dialog.should_close() {
+            self.custom_build = None;
+        }
     }
 
     fn confirm_delete(
@@ -308,7 +382,9 @@ impl VersionManager {
                                     strip.cell(|ui| {
                                         ui.add_space(6.0);
                                         ui.columns(3, |columns| {
-                                            full_width_button(&mut columns[0], "Add Custom");
+                                            if full_width_button(&mut columns[0], "Add Custom").clicked() {
+                                                self.custom_build = Some(CustomBuildDialog::default());
+                                            }
                                             let selected =
                                                 self.selected_installed.as_ref().filter(|selected| {
                                                     state
@@ -775,7 +851,7 @@ fn installed_versions(
                         choice = Some(index);
                     }
                 });
-                row.col(|ui| version_cell(ui, version_label(&version.name), &version.name));
+                row.col(|ui| version_cell(ui, version.display_name(), &version.name));
                 for value in [&version.codename, &version.version_type, &version.date] {
                     row.col(|ui| version_cell(ui, value, value));
                 }

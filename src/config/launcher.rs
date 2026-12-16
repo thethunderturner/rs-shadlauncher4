@@ -73,6 +73,12 @@ impl Launcher {
         })
     }
 
+    pub fn add_custom_build(&mut self, name: &str, path: &str) -> Result<(), String> {
+        let version = self.versions.custom_build(name, path)?;
+        self.save_version_change(|versions| versions.add_installation(version))
+            .map_err(|error| format!("Could not save the custom build: {error}"))
+    }
+
     pub fn set_default_version(&mut self, index: usize) -> io::Result<()> {
         if index >= self.versions.installed_version.len() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Installed version no longer exists"));

@@ -41,6 +41,14 @@ pub struct InstalledVersion {
 }
 
 impl InstalledVersion {
+    pub fn display_name(&self) -> &str {
+        if self.version_type == VersionType::Custom.label() {
+            &self.name
+        } else {
+            version_label(&self.name)
+        }
+    }
+
     pub fn is_canary(&self) -> bool {
         self.version_type == VersionType::Canary.label()
     }
@@ -150,6 +158,38 @@ impl Versions {
         }
     }
 
+    pub fn custom_build(&self, name: &str, path: &str) -> Result<InstalledVersion, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Enter a build name.".into());
+        }
+        let path = std::path::absolute(path.trim()).map_err(|error| format!("Invalid path: {error}"))?;
+        let metadata = path
+            .metadata()
+            .map_err(|error| format!("Cannot access the executable: {error}"))?;
+        if !metadata.is_file() {
+            return Err("Choose the shadPS4 executable file.".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return Err("The selected file lacks execute permission.".into());
+            }
+        }
+        if self.installed_version.iter().any(|version| version.path == path) {
+            return Err("This executable is already listed in Installed Versions.".into());
+        }
+        Ok(InstalledVersion {
+            default: false,
+            codename: String::new(),
+            date: String::new(),
+            name: name.into(),
+            path,
+            version_type: VersionType::Custom.label().into(),
+        })
+    }
+
     pub fn add_installation(&mut self, version: InstalledVersion) {
         let installed = &mut self.installed_version;
         installed.retain(|existing| !version.replaces_channel(existing));
@@ -196,4 +236,51 @@ async fn published_releases(client: &octocrab::Octocrab) -> octocrab::Result<Vec
     let mut releases = client.all_pages(first_page).await?;
     releases.retain(|release| !release.draft);
     Ok(releases)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_build_round_trips_as_an_external_executable() {
+        let path = std::env::current_exe().unwrap();
+        let name = "Pre-release-shadPS4-local";
+        let mut versions = Versions::default();
+        let build = versions.custom_build(name, path.to_str().unwrap()).unwrap();
+        versions.add_installation(build);
+        let saved = serde_json::to_vec(&versions).unwrap();
+        let loaded: Versions = serde_json::from_slice(&saved).unwrap();
+        let build = loaded.default_installation().unwrap();
+        assert_eq!(build.display_name(), name);
+        assert_eq!(build.version_type, "Custom");
+        assert_eq!(build.executable().unwrap(), path);
+        assert!(
+            removable_directory(&loaded.installed_version, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(loaded.custom_build("Duplicate", path.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn custom_build_requires_a_name_and_file() {
+        let versions = Versions::default();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            versions
+                .custom_build(" ", std::env::current_exe().unwrap().to_str().unwrap())
+                .is_err()
+        );
+        assert!(
+            versions
+                .custom_build("Local", dir.path().to_str().unwrap())
+                .is_err()
+        );
+        assert!(
+            versions
+                .custom_build("Local", dir.path().join("missing").to_str().unwrap())
+                .is_err()
+        );
+    }
 }
