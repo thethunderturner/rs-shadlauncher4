@@ -267,7 +267,6 @@ impl RowWidget {
                 }
             }
         });
-        ui.add_enabled(false, egui::Button::new("ZAR compression"));
         (added || removed, launch)
     }
 }
@@ -276,6 +275,11 @@ fn open_folder_button(ui: &mut Ui, label: &str, path: Option<&Path>) {
     if ui.add_enabled(path.is_some(), egui::Button::new(label)).clicked()
         && let Some(path) = path
     {
+        let path = if crate::library::zar::is_archive(path) {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
         if !path.is_dir() {
             eprintln!("Folder is unavailable: {}", path.display());
         } else if let Err(error) = open::that_detached(path) {

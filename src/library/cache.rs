@@ -207,7 +207,7 @@ fn read_artwork(path: Option<&Path>, width: u32, height: u32) -> Option<Vec<u8>>
     let path = path?;
 
     let result = (|| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let bytes = std::fs::read(path)?;
+        let bytes = super::zar::read(path)?;
         let image = image::load_from_memory(&bytes)?;
         let resized = image.thumbnail(width, height);
 

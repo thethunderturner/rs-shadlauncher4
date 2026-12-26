@@ -349,10 +349,10 @@ fn run(receiver: mpsc::Receiver<Command>, generation: Arc<AtomicU64>) {
                     continue;
                 }
                 let result = (|| -> Result<Option<Playback>, String> {
-                    let Some(path) = paths.into_iter().find(|path| path.is_file()) else {
+                    let Some(path) = paths.into_iter().find(|path| super::zar::exists(path)) else {
                         return Ok(None);
                     };
-                    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+                    let bytes = super::zar::read(&path).map_err(|error| error.to_string())?;
                     let Some(audio) = decode(&bytes, cancelled)? else {
                         return Ok(None);
                     };

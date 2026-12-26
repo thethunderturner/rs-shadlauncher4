@@ -76,7 +76,12 @@ fn run(
         format!("Could not find the executable for {} at {}: {error}", version.name, version.path.display())
     })?;
     let game_dir = title.app_path.as_ref().ok_or("The base game is missing.")?;
-    let eboot = std::path::absolute(game_dir.join("eboot.bin")).map_err(|error| error.to_string())?;
+    let boot_path = if crate::library::zar::is_archive(game_dir) {
+        game_dir.clone()
+    } else {
+        game_dir.join("eboot.bin")
+    };
+    let eboot = std::path::absolute(boot_path).map_err(|error| error.to_string())?;
     if !eboot.is_file() {
         return Err(format!("Game executable is missing: {}", eboot.display()));
     }

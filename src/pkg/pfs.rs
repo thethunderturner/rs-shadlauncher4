@@ -1,4 +1,5 @@
 use super::{invalid, read_range};
+use crate::library::safe_component;
 use aes::{
     Aes128Dec, Aes128Enc,
     cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt},
@@ -322,45 +323,6 @@ fn blocks_for(inode: Inode) -> io::Result<usize> {
         .ok()
         .filter(|blocks| *blocks <= inode.blocks)
         .ok_or_else(|| invalid("Invalid PFS file size."))
-}
-
-fn safe_component(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.ends_with(['.', ' '])
-        && !name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
-        && !matches!(
-            name.split('.')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_uppercase()
-                .as_str(),
-            "CON"
-                | "PRN"
-                | "AUX"
-                | "NUL"
-                | "COM1"
-                | "COM2"
-                | "COM3"
-                | "COM4"
-                | "COM5"
-                | "COM6"
-                | "COM7"
-                | "COM8"
-                | "COM9"
-                | "LPT1"
-                | "LPT2"
-                | "LPT3"
-                | "LPT4"
-                | "LPT5"
-                | "LPT6"
-                | "LPT7"
-                | "LPT8"
-                | "LPT9"
-        )
 }
 
 fn le32(bytes: &[u8], offset: usize) -> u32 {

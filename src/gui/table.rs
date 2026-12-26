@@ -4,6 +4,7 @@ use crate::gui::game_log::GameLog;
 use crate::gui::widgets::RowWidget;
 use crate::gui::windows::compatibility_report::CompatibilityReport;
 use crate::gui::windows::settings::SettingsWindow;
+use crate::gui::windows::zar::ZarWindow;
 use crate::launcher::themes::table_visuals;
 use crate::library::attrac9::Player;
 use crate::library::cache::Db;
@@ -21,6 +22,7 @@ pub struct Table {
     sound: Player,
     custom_settings_window: SettingsWindow, // for the custom settings
     compatibility_report: CompatibilityReport,
+    zar: ZarWindow,
 }
 
 impl Table {
@@ -31,6 +33,10 @@ impl Table {
             .iter()
             .map(|&index| &state.loaded_titles.loaded_titles[index].title)
             .find(|title| title.serial == serial)
+    }
+
+    pub fn can_launch(&self, title: &Title) -> bool {
+        !self.zar.deleting(&title.serial)
     }
 
     pub fn stop_background_music(&mut self) {
@@ -161,7 +167,9 @@ impl Table {
                         });
 
                         let response = row.response();
-                        let mut launch = response.double_clicked().then_some(LaunchConfig::PerGame);
+                        let can_launch = !game_log.is_running() && !self.zar.deleting(&loaded.title.serial);
+                        let mut launch =
+                            (can_launch && response.double_clicked()).then_some(LaunchConfig::PerGame);
                         if response.clicked() || response.secondary_clicked() || launch.is_some() {
                             let title = &loaded.title;
                             let selection_changed = self.selected.as_deref() != Some(&title.serial);
@@ -189,9 +197,11 @@ impl Table {
                                 &mut state.launcher,
                                 loaded,
                                 &mut self.custom_settings_window,
-                                !game_log.is_running(),
+                                can_launch,
                                 &mut self.compatibility_report,
                             );
+                            self.zar
+                                .menu(ui, &loaded.title, !game_log.is_running() && !state.is_busy);
                             folders_changed |= changed;
                             launch = config.or(launch);
                         });
@@ -205,6 +215,10 @@ impl Table {
         });
         self.custom_settings_window.show(ui, state, true);
         self.compatibility_report.show(ui.ctx());
+        if self.zar.show(ui.ctx(), game_log.active_serial()) {
+            self.sound.stop();
+            state.scan.start(ui.ctx(), &state.config);
+        }
         folders_changed
     }
 
