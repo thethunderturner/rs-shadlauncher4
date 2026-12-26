@@ -10,3 +10,15 @@ pub mod settings;
 pub mod title_updates;
 pub mod update;
 pub mod version_manager;
+pub mod zar;
+
+pub(super) fn format_elapsed(duration: std::time::Duration) -> String {
+    let seconds = duration.as_secs();
+    format!(
+        "{:02}:{:02}:{:02}.{}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        duration.subsec_millis() / 100
+    )
+}

@@ -14,7 +14,7 @@ An egui-based game launcher for the shadPS4 emulator. This launcher helps you ef
 
 - **Game List:** See your games in a table like format. Grid view coming soon. You can search by title ID or title, by category (Demo, TV, etc), and also make your own folders which you can add any game you want.
 - **PKG Install** - Coming soon.
-- **ZArchive (.zar) Support** - Coming soon.
+- **ZArchive (.zar) Support** - Right-click a title and choose **ZAR Compression** to compress or extract the game and its patch. Each gets a separate archive beside its original folder. The launcher verifies archives before offering to delete the originals and can launch archived games directly.
 - **Trophy Viewer** - Coming soon.
 - **DLC Viewer** - Coming soon.
 - **SFO Viewer** - Coming soon.

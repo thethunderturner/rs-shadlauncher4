@@ -37,7 +37,11 @@ impl GameLog {
         self.active.is_some()
     }
 
-    pub(crate) fn active_version_path(&self) -> Option<&std::path::Path> {
+    pub fn active_serial(&self) -> Option<&str> {
+        self.active.as_ref().map(|game| game.title.serial.as_str())
+    }
+
+    pub fn active_version_path(&self) -> Option<&std::path::Path> {
         self.active.as_ref().map(|game| game.version.path.as_path())
     }
 

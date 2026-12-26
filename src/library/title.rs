@@ -19,7 +19,7 @@ pub struct Title {
 }
 
 pub fn existing_file(path: PathBuf) -> Option<PathBuf> {
-    path.is_file().then_some(path)
+    super::zar::exists(&path).then_some(path)
 }
 
 pub fn find_icon(game_dir: &Path) -> Option<PathBuf> {

@@ -29,7 +29,10 @@ impl Toolbar {
             ui.horizontal_top(|ui| {
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
-                        let play = !game_log.is_running() && table.selected_title(state).is_some();
+                        let play = !game_log.is_running()
+                            && table
+                                .selected_title(state)
+                                .is_some_and(|title| table.can_launch(title));
                         let resume = game_log.can_resume();
                         if playback_button(
                             ui,

@@ -1,3 +1,4 @@
+use super::format_elapsed;
 use crate::{
     app::State,
     pkg::{InstallKeys, Package},
@@ -30,17 +31,6 @@ impl Status {
             Self::Done(duration) => Some(*duration),
         }
     }
-}
-
-fn format_elapsed(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    format!(
-        "{:02}:{:02}:{:02}.{}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60,
-        duration.subsec_millis() / 100
-    )
 }
 
 enum Event {

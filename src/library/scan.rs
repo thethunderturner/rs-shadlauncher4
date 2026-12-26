@@ -3,8 +3,9 @@ use crate::gui::windows::progress;
 use crate::gui::windows::progress::Progress;
 use crate::library::cache::{Db, LoadedTitles};
 use crate::library::title::{Title, find_background, find_icon};
+use crate::library::zar;
 use crate::sfo::parse_param::attribute::{supports_neo, supports_vr};
-use crate::sfo::reader::read_sfo;
+use crate::sfo::reader::parse_sfo;
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -153,11 +154,12 @@ impl Scan {
             );
             let sfo_path = title_path.join("sce_sys").join("param.sfo");
 
-            if !sfo_path.is_file() {
+            let archived = zar::is_archive(&title_path);
+            if !archived && !sfo_path.is_file() {
                 continue;
             }
 
-            let data_table = match read_sfo(&sfo_path) {
+            let data_table = match zar::read(&sfo_path).and_then(|bytes| parse_sfo(&bytes)) {
                 Ok(sfo) => sfo.data_table,
                 Err(error) => {
                     eprintln!("Skipping {}: {error}", sfo_path.display());
@@ -170,10 +172,13 @@ impl Scan {
                 continue;
             };
 
-            let folder_name = title_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let folder_name = if archived {
+                title_path.file_stem()
+            } else {
+                title_path.file_name()
+            }
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
             let is_patch = folder_name.ends_with("-patch") || folder_name.ends_with("-UPDATE");
 
             let attribute_bytes = data_table
@@ -186,6 +191,19 @@ impl Scan {
                 serial,
                 ..Default::default()
             });
+
+            // When the user keeps both forms, select the most recently created output.
+            let previous = if is_patch {
+                &title.patch_path
+            } else {
+                &title.app_path
+            };
+            if let Some(previous) = previous {
+                let modified = |p: &std::path::Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+                if (modified(previous), previous) > (modified(&title_path), &title_path) {
+                    continue;
+                }
+            }
 
             // Patch metadata wins, even when the app is scanned afterward.
             if is_patch || title.patch_path.is_none() {
