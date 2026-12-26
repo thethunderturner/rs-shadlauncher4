@@ -120,7 +120,7 @@ impl FileWindow {
                         );
                     }
                 }
-                self.show_queue(ui);
+                self.show_queue(ui, running);
                 if let Some(error) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
@@ -151,7 +151,8 @@ impl FileWindow {
         self.open = open;
     }
 
-    fn show_queue(&self, ui: &mut egui::Ui) {
+    fn show_queue(&mut self, ui: &mut egui::Ui, running: bool) {
+        let mut remove = None;
         ui.scope(|ui| {
             *ui.visuals_mut() = egui::Visuals::dark();
             egui::Frame::group(ui.style())
@@ -165,8 +166,9 @@ impl FileWindow {
                         .column(Column::remainder().at_least(170.0).clip(true))
                         .column(Column::exact(105.0))
                         .column(Column::exact(100.0))
+                        .column(Column::exact(75.0))
                         .header(height, |mut header| {
-                            for label in ["Package", "Serial", "Status"] {
+                            for label in ["Package", "Serial", "Status", "Action"] {
                                 header.col(|ui| {
                                     ui.strong(label);
                                 });
@@ -174,7 +176,8 @@ impl FileWindow {
                         })
                         .body(|body| {
                             body.rows(height, self.queue.len(), |mut row| {
-                                let job = &self.queue[row.index()];
+                                let index = row.index();
+                                let job = &self.queue[index];
                                 row.col(|ui| {
                                     ui.add(egui::Label::new(&job.package.name).truncate())
                                         .on_hover_text(job.package.path.display().to_string());
@@ -197,10 +200,23 @@ impl FileWindow {
                                             .on_hover_text(error);
                                     }
                                 });
+                                row.col(|ui| {
+                                    if ui
+                                        .add_enabled(!running, egui::Button::new("Remove"))
+                                        .on_hover_text("Remove from the queue and keep the file on disk")
+                                        .on_disabled_hover_text("Wait for installation to finish")
+                                        .clicked()
+                                    {
+                                        remove = Some(index);
+                                    }
+                                });
                             });
                         });
                 });
         });
+        if let Some(index) = remove {
+            self.queue.remove(index);
+        }
     }
 
     fn add_packages(&mut self) {

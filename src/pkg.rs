@@ -302,6 +302,16 @@ fn decrypt_entry(entry: &Entry, derived: &[u8; 32], data: &mut [u8]) -> io::Resu
     Ok(())
 }
 
+fn read_encrypted_metadata(file: &mut File, entry: &Entry, derived: &[u8; 32]) -> io::Result<Vec<u8>> {
+    // The table records the plaintext length. The stored ciphertext includes
+    // the rest of the final AES block, which is not part of the output file.
+    let stored_size = entry.size.next_multiple_of(16);
+    let mut data = read_range(file, entry.offset, stored_size, 16 * 1024 * 1024)?;
+    decrypt_entry(entry, derived, &mut data)?;
+    data.truncate(entry.size as usize);
+    Ok(data)
+}
+
 fn extract_metadata(pkg: &mut PkgFile, root: &Path, keys: &InstallKeys) -> io::Result<()> {
     let derived = if pkg
         .entries
@@ -323,8 +333,7 @@ fn extract_metadata(pkg: &mut PkgFile, root: &Path, keys: &InstallKeys) -> io::R
             && matches!(entry.id, 0x400..=0x403)
         {
             use std::io::Write;
-            let mut data = read_range(&mut pkg.file, entry.offset, entry.size, 16 * 1024 * 1024)?;
-            decrypt_entry(entry, derived, &mut data)?;
+            let data = read_encrypted_metadata(&mut pkg.file, entry, derived)?;
             output.write_all(&data)?;
         } else {
             pkg.file.seek(SeekFrom::Start(entry.offset))?;
@@ -406,4 +415,40 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn be32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypted_metadata_reads_complete_blocks_and_keeps_logical_size() -> io::Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let mut entry = Entry {
+            raw: [0; 32],
+            id: 0x403,
+            offset: 32,
+            size: 0x214,
+        };
+        let derived = [0; 32];
+
+        // A partial final block must come from the file, never invented padding.
+        file.set_len(entry.offset + entry.size)?;
+        assert_eq!(
+            read_encrypted_metadata(&mut file, &entry, &derived)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        file.set_len(entry.offset + 0x220)?;
+        let data = read_encrypted_metadata(&mut file, &entry, &derived)?;
+        assert_eq!(data.len(), 0x214);
+        // OpenSSL AES-128-CBC reference for the zero-filled fixture.
+        assert_eq!(&data[0x210..], &[0xf1, 0x68, 0x46, 0x17]);
+
+        entry.size = 0x220;
+        assert_eq!(read_encrypted_metadata(&mut file, &entry, &derived)?.len(), 0x220);
+        Ok(())
+    }
 }
