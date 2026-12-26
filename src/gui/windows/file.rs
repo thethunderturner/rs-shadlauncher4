@@ -17,15 +17,36 @@ struct Job {
 
 enum Status {
     Waiting,
-    InProgress,
-    Done,
+    InProgress(Instant),
+    Done(Duration),
     Failed(String),
 }
 
+impl Status {
+    fn elapsed(&self) -> Option<Duration> {
+        match self {
+            Self::Waiting | Self::Failed(_) => None,
+            Self::InProgress(start) => Some(start.elapsed()),
+            Self::Done(duration) => Some(*duration),
+        }
+    }
+}
+
+fn format_elapsed(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    format!(
+        "{:02}:{:02}:{:02}.{}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        duration.subsec_millis() / 100
+    )
+}
+
 enum Event {
-    Started(usize),
+    Started(usize, Instant),
     Progress(u64, u64),
-    Finished(usize, std::io::Result<()>),
+    Finished(usize, Duration, std::io::Result<()>),
 }
 
 #[derive(Default)]
@@ -81,7 +102,7 @@ impl FileWindow {
         let mut open = self.open;
         egui::Window::new("Install PKGs")
             .open(&mut open)
-            .default_width(630.0)
+            .default_width(810.0)
             .collapsible(false)
             .show(ui.ctx(), |ui| {
                 if !missing.is_empty() && !running {
@@ -165,10 +186,12 @@ impl FileWindow {
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                         .column(Column::remainder().at_least(170.0).clip(true))
                         .column(Column::exact(105.0))
+                        .column(Column::exact(75.0).clip(true))
+                        .column(Column::exact(100.0))
                         .column(Column::exact(100.0))
                         .column(Column::exact(75.0))
                         .header(height, |mut header| {
-                            for label in ["Package", "Serial", "Status", "Action"] {
+                            for label in ["Package", "Serial", "Version", "Status", "Time", "Action"] {
                                 header.col(|ui| {
                                     ui.strong(label);
                                 });
@@ -185,19 +208,30 @@ impl FileWindow {
                                 row.col(|ui| {
                                     ui.monospace(&job.package.serial);
                                 });
+                                row.col(|ui| {
+                                    ui.add(egui::Label::new(&job.package.version).truncate());
+                                });
                                 row.col(|ui| match &job.status {
                                     Status::Waiting => {
                                         ui.label("Waiting");
                                     }
-                                    Status::InProgress => {
+                                    Status::InProgress(_) => {
                                         ui.label("In progress");
                                     }
-                                    Status::Done => {
+                                    Status::Done(_) => {
                                         ui.label("Done");
                                     }
                                     Status::Failed(error) => {
                                         ui.colored_label(ui.visuals().error_fg_color, "Failed")
                                             .on_hover_text(error);
+                                    }
+                                });
+                                row.col(|ui| {
+                                    if let Some(duration) = job.status.elapsed() {
+                                        ui.monospace(format_elapsed(duration));
+                                        if matches!(job.status, Status::InProgress(_)) {
+                                            ui.ctx().request_repaint_after(Duration::from_millis(100));
+                                        }
                                     }
                                 });
                                 row.col(|ui| {
@@ -265,7 +299,8 @@ impl FileWindow {
                     ctx.request_repaint();
                 };
                 for (index, package) in jobs {
-                    send(Event::Started(index));
+                    let start = Instant::now();
+                    send(Event::Started(index, start));
                     let mut last = None;
                     let result = package.install(&destination, &keys, |written, total| {
                         if written == total
@@ -277,7 +312,7 @@ impl FileWindow {
                             last = Some(Instant::now());
                         }
                     });
-                    send(Event::Finished(index, result));
+                    send(Event::Finished(index, start.elapsed(), result));
                 }
                 drop(sender);
                 ctx.request_repaint();
@@ -300,15 +335,15 @@ impl FileWindow {
         let Some(worker) = &self.worker else { return };
         loop {
             match worker.try_recv() {
-                Ok(Event::Started(index)) => {
+                Ok(Event::Started(index, start)) => {
                     self.progress = None;
-                    self.queue[index].status = Status::InProgress;
+                    self.queue[index].status = Status::InProgress(start);
                 }
                 Ok(Event::Progress(written, total)) => self.progress = Some((written, total)),
-                Ok(Event::Finished(index, result)) => {
+                Ok(Event::Finished(index, elapsed, result)) => {
                     let job = &mut self.queue[index];
                     job.status = match result {
-                        Ok(()) => Status::Done,
+                        Ok(()) => Status::Done(elapsed),
                         Err(error) => {
                             let error = error.to_string();
                             self.error = Some(format!("{}: {error}", job.package.name));
@@ -321,7 +356,7 @@ impl FileWindow {
                     self.worker = None;
                     self.progress = None;
                     for job in &mut self.queue {
-                        if matches!(job.status, Status::InProgress) {
+                        if matches!(job.status, Status::InProgress(_)) {
                             job.status = Status::Failed("The install worker stopped unexpectedly.".into());
                         }
                     }
@@ -329,5 +364,22 @@ impl FileWindow {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_time_tracks_only_active_and_completed_installs() {
+        assert_eq!(Status::Waiting.elapsed(), None);
+        assert_eq!(Status::Failed("error".into()).elapsed(), None);
+        let duration = Duration::from_millis(3_723_499);
+        let running = Status::InProgress(Instant::now() - Duration::from_secs(1));
+        assert!(running.elapsed().unwrap() >= Duration::from_secs(1));
+        assert_eq!(Status::Done(duration).elapsed(), Some(duration));
+        assert_eq!(format_elapsed(duration), "01:02:03.4");
+        assert_eq!(format_elapsed(Duration::ZERO), "00:00:00.0");
     }
 }

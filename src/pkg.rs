@@ -6,11 +6,11 @@ use crate::{
     sfo::reader::parse_sfo,
 };
 use aes::{
-    Aes128,
-    cipher::{Block, BlockDecrypt, KeyInit},
+    Aes128Dec, Aes128Enc,
+    cipher::{Block, BlockCipherDecrypt, KeyInit},
 };
 use ring::{digest, hmac};
-use rsa::{BigUint, Pkcs1v15Encrypt, RsaPrivateKey, traits::PublicKeyParts};
+use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey, traits::PublicKeyParts};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
@@ -18,8 +18,8 @@ use std::{
 };
 
 pub struct InstallKeys {
-    derived: RsaPrivateKey,
-    fake: RsaPrivateKey,
+    derived: PrivateKey,
+    fake: PrivateKey,
 }
 
 impl InstallKeys {
@@ -31,17 +31,17 @@ impl InstallKeys {
     }
 }
 
-fn rsa_key(key: &Keyset, name: &str) -> Result<RsaPrivateKey, String> {
+fn rsa_key(key: &Keyset, name: &str) -> Result<PrivateKey, String> {
     let parse = |value: &str| {
         let value = value.trim();
         let value = value
             .strip_prefix("0x")
             .or_else(|| value.strip_prefix("0X"))
             .unwrap_or(value);
-        BigUint::parse_bytes(value.as_bytes(), 16)
-            .ok_or_else(|| format!("{name} has missing or invalid RSA values."))
+        BoxedUint::from_str_radix_vartime(value, 16)
+            .map_err(|_| format!("{name} has missing or invalid RSA values."))
     };
-    let key = RsaPrivateKey::from_components(
+    let key = PrivateKey::from_components(
         parse(&key.modulus)?,
         parse(&key.public_exponent)?,
         parse(&key.private_exponent)?,
@@ -59,6 +59,7 @@ pub struct Package {
     pub path: PathBuf,
     pub name: String,
     pub serial: String,
+    pub version: String,
     content_id: String,
     kind: PackageKind,
 }
@@ -75,6 +76,12 @@ struct Entry {
     id: u32,
     offset: u64,
     size: u64,
+}
+
+impl Entry {
+    fn encrypted_metadata(&self) -> bool {
+        matches!(self.id, 0x400..=0x403) && self.size > 0
+    }
 }
 
 struct PkgFile {
@@ -174,6 +181,12 @@ impl PkgFile {
                         .into_owned()
                 }),
             serial: serial.to_owned(),
+            version: sfo
+                .data_table
+                .find_string("APP_VER")
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| sfo.data_table.find_string("VERSION"))
+                .unwrap_or_default(),
             content_id: self.content_id.clone(),
             kind,
         })
@@ -188,7 +201,10 @@ impl Package {
     pub fn install(&self, root: &Path, keys: &InstallKeys, progress: impl FnMut(u64, u64)) -> io::Result<()> {
         let mut pkg = PkgFile::open(&self.path)?;
         let current = pkg.identity(&self.path)?;
-        if current.content_id != self.content_id || current.kind != self.kind {
+        if current.content_id != self.content_id
+            || current.kind != self.kind
+            || current.version != self.version
+        {
             return Err(invalid("The package changed after it was queued. Add it again."));
         }
         let target = match self.kind {
@@ -212,9 +228,11 @@ impl Package {
             .ok_or_else(|| invalid("Invalid install destination."))?;
         fs::create_dir_all(parent)?;
         let staging = tempfile::tempdir_in(parent)?;
-        extract_metadata(&mut pkg, staging.path(), keys)?;
-        if pkg.image_len != 0 {
-            let (data, tweak) = image_keys(&mut pkg, keys)?;
+        let needs_key = pkg.image_len != 0 || pkg.entries.iter().any(Entry::encrypted_metadata);
+        let derived = needs_key.then(|| derived_key(&mut pkg, keys)).transpose()?;
+        extract_metadata(&mut pkg, staging.path(), derived.as_ref())?;
+        if let Some(derived) = derived.as_ref().filter(|_| pkg.image_len != 0) {
+            let (data, tweak) = image_keys(&mut pkg, keys, derived)?;
             pfs::extract(
                 &mut pkg.file,
                 (pkg.image_start, pkg.image_len),
@@ -247,15 +265,18 @@ fn derived_key(pkg: &mut PkgFile, keys: &InstallKeys) -> io::Result<[u8; 32]> {
     unwrap_rsa(&keys.derived, &encrypted)
 }
 
-fn image_keys(pkg: &mut PkgFile, keys: &InstallKeys) -> io::Result<(Aes128, Aes128)> {
-    let derived = derived_key(pkg, keys)?;
+fn image_keys(
+    pkg: &mut PkgFile,
+    keys: &InstallKeys,
+    derived: &[u8; 32],
+) -> io::Result<(Aes128Dec, Aes128Enc)> {
     let entry = pkg
         .entries
         .iter()
         .find(|entry| entry.id == 0x20 && entry.size >= 256)
         .ok_or_else(|| invalid("The package is missing its image key."))?;
     let mut image_key = read_range(&mut pkg.file, entry.offset, 256, 256)?;
-    decrypt_entry(entry, &derived, &mut image_key)?;
+    decrypt_entry(entry, derived, &mut image_key)?;
     let key = unwrap_rsa(&keys.fake, &image_key)?;
     if pkg.image_len < 0x380 {
         return Err(invalid("The package PFS header is truncated."));
@@ -266,10 +287,10 @@ fn image_keys(pkg: &mut PkgFile, keys: &InstallKeys) -> io::Result<(Aes128, Aes1
     message[4..].copy_from_slice(&seed);
     let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), &message);
     let (tweak, data) = tag.as_ref().split_at(16);
-    Ok((Aes128::new_from_slice(data).unwrap(), Aes128::new_from_slice(tweak).unwrap()))
+    Ok((Aes128Dec::new_from_slice(data).unwrap(), Aes128Enc::new_from_slice(tweak).unwrap()))
 }
 
-fn unwrap_rsa(key: &RsaPrivateKey, encrypted: &[u8]) -> io::Result<[u8; 32]> {
+fn unwrap_rsa(key: &PrivateKey, encrypted: &[u8]) -> io::Result<[u8; 32]> {
     let decoded = key
         .decrypt(Pkcs1v15Encrypt, encrypted)
         .map_err(|_| invalid("Could not decrypt a PKG key. Verify the FPKG keys in Crypto Key Manager."))?;
@@ -280,7 +301,8 @@ fn unwrap_rsa(key: &RsaPrivateKey, encrypted: &[u8]) -> io::Result<[u8; 32]> {
 }
 
 fn decrypt_entry(entry: &Entry, derived: &[u8; 32], data: &mut [u8]) -> io::Result<()> {
-    if !data.len().is_multiple_of(16) {
+    let (blocks, remainder) = data.as_chunks_mut::<16>();
+    if !remainder.is_empty() {
         return Err(invalid("An encrypted PKG entry is not AES block aligned."));
     }
     let mut material = [0; 64];
@@ -288,11 +310,11 @@ fn decrypt_entry(entry: &Entry, derived: &[u8; 32], data: &mut [u8]) -> io::Resu
     material[32..].copy_from_slice(derived);
     let digest = digest::digest(&digest::SHA256, &material);
     let (iv, key) = digest.as_ref().split_at(16);
-    let cipher = Aes128::new_from_slice(key).unwrap();
+    let cipher = Aes128Dec::new_from_slice(key).unwrap();
     let mut previous = <[u8; 16]>::try_from(iv).unwrap();
-    for bytes in data.chunks_exact_mut(16) {
-        let ciphertext = <[u8; 16]>::try_from(&*bytes).unwrap();
-        let mut block = Block::<Aes128>::from(ciphertext);
+    for bytes in blocks {
+        let ciphertext = *bytes;
+        let mut block = Block::<Aes128Dec>::from(ciphertext);
         cipher.decrypt_block(&mut block);
         for ((byte, decrypted), iv) in bytes.iter_mut().zip(block).zip(previous) {
             *byte = decrypted ^ iv;
@@ -312,16 +334,7 @@ fn read_encrypted_metadata(file: &mut File, entry: &Entry, derived: &[u8; 32]) -
     Ok(data)
 }
 
-fn extract_metadata(pkg: &mut PkgFile, root: &Path, keys: &InstallKeys) -> io::Result<()> {
-    let derived = if pkg
-        .entries
-        .iter()
-        .any(|entry| matches!(entry.id, 0x400..=0x403) && entry.size > 0)
-    {
-        Some(derived_key(pkg, keys)?)
-    } else {
-        None
-    };
+fn extract_metadata(pkg: &mut PkgFile, root: &Path, derived: Option<&[u8; 32]>) -> io::Result<()> {
     let sce_sys = root.join("sce_sys");
     fs::create_dir(&sce_sys)?;
     for entry in &pkg.entries {
@@ -329,8 +342,8 @@ fn extract_metadata(pkg: &mut PkgFile, root: &Path, keys: &InstallKeys) -> io::R
         let path = sce_sys.join(name);
         fs::create_dir_all(path.parent().unwrap())?;
         let mut output = File::create(path)?;
-        if let Some(derived) = &derived
-            && matches!(entry.id, 0x400..=0x403)
+        if let Some(derived) = derived
+            && entry.encrypted_metadata()
         {
             use std::io::Write;
             let data = read_encrypted_metadata(&mut pkg.file, entry, derived)?;

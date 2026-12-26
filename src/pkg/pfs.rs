@@ -1,7 +1,7 @@
 use super::{invalid, read_range};
 use aes::{
-    Aes128,
-    cipher::{Block, BlockDecrypt, BlockEncrypt},
+    Aes128Dec, Aes128Enc,
+    cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt},
 };
 use flate2::read::ZlibDecoder;
 use std::{
@@ -19,8 +19,8 @@ struct Image<'a> {
     file: &'a mut File,
     start: u64,
     length: u64,
-    data: Aes128,
-    tweak: Aes128,
+    data: Aes128Dec,
+    tweak: Aes128Enc,
 }
 
 impl Image<'_> {
@@ -38,23 +38,38 @@ impl Image<'_> {
             end.div_ceil(SECTOR) * SECTOR - start,
             32 * 1024 * 1024,
         )?;
-        for (index, sector) in bytes.chunks_exact_mut(SECTOR as usize).enumerate() {
-            let mut tweak = Block::<Aes128>::default();
-            tweak[..8].copy_from_slice(&(start / SECTOR + index as u64).to_le_bytes());
-            self.tweak.encrypt_block(&mut tweak);
-            let mut tweak = u128::from_le_bytes(tweak.into());
-            for block in sector.chunks_exact_mut(16) {
-                let ciphertext = u128::from_le_bytes(block.try_into().unwrap());
-                let mut decrypted = Block::<Aes128>::from((ciphertext ^ tweak).to_le_bytes());
-                self.data.decrypt_block(&mut decrypted);
-                block.copy_from_slice(&(u128::from_le_bytes(decrypted.into()) ^ tweak).to_le_bytes());
-                tweak = (tweak << 1) ^ ((tweak >> 127) * 0x87);
-            }
+        let (sectors, _) = bytes.as_chunks_mut::<{ SECTOR as usize }>();
+        for (index, sector) in sectors.iter_mut().enumerate() {
+            decrypt_sector(sector, start / SECTOR + index as u64, &self.data, &self.tweak);
         }
         let skip = (offset - start) as usize;
         bytes.copy_within(skip..skip + length as usize, 0);
         bytes.truncate(length as usize);
         Ok(bytes)
+    }
+}
+
+fn decrypt_sector(sector: &mut [u8; SECTOR as usize], index: u64, data: &Aes128Dec, tweak_key: &Aes128Enc) {
+    let mut tweak = Block::<Aes128Enc>::default();
+    tweak[..8].copy_from_slice(&index.to_le_bytes());
+    tweak_key.encrypt_block(&mut tweak);
+    let mut tweak = u128::from_le_bytes(tweak.into());
+
+    // Batch independent blocks so the AES backend can process them in parallel.
+    const BATCH: usize = 16;
+    const { assert!((SECTOR as usize).is_multiple_of(16 * BATCH)) };
+    let (blocks, _) = Block::<Aes128Dec>::slice_as_chunks_mut(sector);
+    for batch in blocks.as_chunks_mut::<BATCH>().0 {
+        let mut masks = [0u128; BATCH];
+        for (block, mask) in batch.iter_mut().zip(&mut masks) {
+            *mask = tweak;
+            block.0 = (u128::from_le_bytes(block.0) ^ tweak).to_le_bytes();
+            tweak = (tweak << 1) ^ ((tweak >> 127) * 0x87);
+        }
+        data.decrypt_blocks(batch);
+        for (block, mask) in batch.iter_mut().zip(&masks) {
+            block.0 = (u128::from_le_bytes(block.0) ^ mask).to_le_bytes();
+        }
     }
 }
 
@@ -126,7 +141,7 @@ fn dirents(mut bytes: &[u8]) -> io::Result<Vec<Dirent<'_>>> {
 pub(super) fn extract(
     file: &mut File,
     image_range: (u64, u64),
-    keys: (Aes128, Aes128),
+    keys: (Aes128Dec, Aes128Enc),
     root: &Path,
     mut progress: impl FnMut(u64, u64),
 ) -> io::Result<()> {
@@ -354,4 +369,29 @@ fn le32(bytes: &[u8], offset: usize) -> u32 {
 
 fn le64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::KeyInit;
+    use ring::digest;
+
+    #[test]
+    fn sector_matches_openssl_xts_across_batches() {
+        let data = Aes128Dec::new(&[1; 16].into());
+        let tweak = Aes128Enc::new(&[2; 16].into());
+        let mut sector = std::array::from_fn(|i| i as u8);
+        decrypt_sector(&mut sector, 0x1_0000_0007, &data, &tweak);
+
+        // SHA-256 of the entire sector decrypted independently with OpenSSL AES-128-XTS.
+        assert_eq!(
+            digest::digest(&digest::SHA256, &sector).as_ref(),
+            &[
+                0xbe, 0x23, 0xe8, 0xf0, 0x0c, 0x72, 0x10, 0xa4, 0x7e, 0x1b, 0x61, 0x73, 0x3d, 0xd8, 0x48,
+                0x67, 0xde, 0x2b, 0xd7, 0xf6, 0xa7, 0x61, 0x52, 0xf1, 0xde, 0x49, 0x47, 0x6e, 0x61, 0x99,
+                0x9d, 0xdc,
+            ]
+        );
+    }
 }
