@@ -7,10 +7,10 @@ pub mod config;
 pub mod devices;
 pub mod emulation;
 mod github;
-mod pkg;
 pub mod gui;
 pub mod launcher;
 pub mod library;
+mod pkg;
 pub mod sfo;
 pub mod versions;
 
