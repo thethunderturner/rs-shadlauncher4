@@ -143,8 +143,14 @@ impl Seek for ArchiveInput<'_> {
 struct Item {
     path: PathBuf,
     size: u64,
-    modified: SystemTime,
-    directory: bool,
+    // Directories are tracked by path and by their children, not by their timestamps.
+    file_modified: Option<SystemTime>,
+}
+
+impl Item {
+    fn is_dir(&self) -> bool {
+        self.file_modified.is_none()
+    }
 }
 
 // Keep an ordered inventory so edits made while the prompt is open prevent deletion.
@@ -155,16 +161,21 @@ fn inventory(root: &Path, cancel: &Cancellation) -> Result<Vec<Item>> {
         .into_iter()
         .map(|entry| {
             cancel.check()?;
-            let entry = entry?;
-            let meta = entry.metadata()?;
+            let path = entry?.into_path();
+            // On Windows DirEntry::metadata uses cached directory enumeration data.
+            // Query the path directly on every pass without following links.
+            let meta = walkdir::symlink_metadata(&path)?;
             if !meta.is_dir() && !meta.is_file() {
-                return Err(format!("Unsupported link or special file: {}", entry.path().display()).into());
+                return Err(format!("Unsupported link or special file: {}", path.display()).into());
             }
             Ok(Item {
-                path: entry.into_path(),
+                path,
                 size: if meta.is_file() { meta.len() } else { 0 },
-                modified: meta.modified()?,
-                directory: meta.is_dir(),
+                file_modified: if meta.is_file() {
+                    Some(meta.modified()?)
+                } else {
+                    None
+                },
             })
         })
         .collect()
@@ -179,7 +190,7 @@ pub struct Converted {
 
 impl Converted {
     pub fn source_is_folder(&self) -> bool {
-        self.original[0].directory
+        self.original[0].is_dir()
     }
 }
 
@@ -199,7 +210,7 @@ pub fn delete_originals(files: &[Converted]) -> Result<()> {
     for file in files {
         // Remove only inventoried entries, never newly added files.
         for item in file.original.iter().rev() {
-            if item.directory {
+            if item.is_dir() {
                 fs::remove_dir(&item.path)?;
             } else {
                 fs::remove_file(&item.path)?;
@@ -231,7 +242,7 @@ pub fn convert(
         let destination = action.destination(source);
         ensure_free(&destination)?;
         let original = inventory(source, cancel)?;
-        if original[0].directory != (action == Action::Compress) {
+        if original[0].is_dir() != (action == Action::Compress) {
             return Err(format!("Unexpected source type: {}", source.display()).into());
         }
         jobs.push(Converted {
@@ -323,7 +334,7 @@ fn pack(job: &Converted, output: &Path, cancel: &Cancellation, mut progress: imp
         if !super::safe_component(name) {
             return Err(format!("Unsupported filename: {path}").into());
         }
-        if item.directory {
+        if item.is_dir() {
             writer.make_dir(path, false)?;
             continue;
         }
@@ -517,6 +528,51 @@ mod tests {
         fs::write(&patch, b"existing")?;
         assert!(convert(&title, Action::Compress, &Cancellation::default(), |_, _, _| {}).is_err());
         assert_eq!(fs::read(patch)?, b"existing");
+        assert!(!temp.path().join("Game.v1.zar").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_timestamp_changes_do_not_invalidate_the_inventory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let title = game(temp.path())?;
+        let app = title.app_path.unwrap();
+        let cancel = Cancellation::default();
+        let before = inventory(&app, &cancel)?;
+        let folder = app.join("sce_sys");
+        #[cfg(unix)]
+        File::open(&folder)?
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))?;
+        #[cfg(not(unix))]
+        {
+            let transient = folder.join("transient");
+            fs::write(&transient, b"")?;
+            fs::remove_file(transient)?;
+        }
+        assert!(inventory(&app, &cancel)? == before);
+        Ok(())
+    }
+
+    #[test]
+    fn same_size_edit_during_compression_keeps_the_sources() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let title = game(temp.path())?;
+        let file = title.patch_path.as_ref().unwrap().join("eboot.bin");
+        let mut edited = false;
+        let result = convert(&title, Action::Compress, &Cancellation::default(), |_, _, _| {
+            if !edited {
+                fs::write(&file, b"changed").unwrap();
+                File::options()
+                    .write(true)
+                    .open(&file)
+                    .unwrap()
+                    .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+                    .unwrap();
+                edited = true;
+            }
+        });
+        assert!(edited && result.is_err());
+        assert_eq!(fs::read(file)?, b"changed");
         assert!(!temp.path().join("Game.v1.zar").exists());
         Ok(())
     }
