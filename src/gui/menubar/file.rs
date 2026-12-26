@@ -1,3 +1,4 @@
+use crate::app::State;
 use crate::gui::windows::file::FileWindow;
 use eframe::egui;
 use eframe::egui::Button;
@@ -8,7 +9,7 @@ pub struct File {
 }
 
 impl File {
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn show(&mut self, ui: &mut egui::Ui, state: &State) {
         ui.menu_button("File", |ui| {
             if ui
                 .add(
@@ -20,7 +21,8 @@ impl File {
                 )
                 .clicked()
             {
-                self.file_window.open = true;
+                self.file_window.open(state);
+                ui.close();
             }
             if ui
                 .add(
@@ -35,6 +37,6 @@ impl File {
                 ui.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         });
-        self.file_window.show(ui)
+        self.file_window.show(ui, state)
     }
 }
