@@ -99,6 +99,24 @@ impl Db {
             .collect()
     }
 
+    pub fn update_title_paths(&self, title: &Title) -> std::io::Result<()> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE titles SET app_path = ?1, patch_path = ?2 WHERE serial = ?3",
+                params![
+                    title.app_path.as_deref().map(Path::to_string_lossy),
+                    title.patch_path.as_deref().map(Path::to_string_lossy),
+                    title.serial,
+                ],
+            )
+            .map_err(std::io::Error::other)?;
+        if updated == 0 {
+            return Err(std::io::Error::other(format!("{} is missing from the cache.", title.serial)));
+        }
+        Ok(())
+    }
+
     pub fn save_titles(&mut self, titles: &[Title]) -> rusqlite::Result<()> {
         self.save_titles_with_progress(titles, |_, _| {})
     }
@@ -222,5 +240,50 @@ fn read_artwork(path: Option<&Path>, width: u32, height: u32) -> Option<Vec<u8>>
             eprintln!("Failed to cache artwork {}: {error}", path.display());
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zar_path_update_preserves_cached_data_and_other_titles() -> Result<(), Box<dyn std::error::Error>> {
+        let mut db = Db {
+            conn: Connection::open_in_memory()?,
+        };
+        db.create_tables()?;
+        let mut game = Title {
+            serial: "GAME".into(),
+            app_path: Some("Game".into()),
+            patch_path: Some("Game-patch".into()),
+            ..Default::default()
+        };
+        let other = Title {
+            serial: "OTHER".into(),
+            app_path: Some("Other".into()),
+            ..Default::default()
+        };
+        assert!(db.update_title_paths(&game).is_err());
+        db.save_titles(&[game.clone(), other.clone()])?;
+        db.conn.execute(
+            "UPDATE titles SET icon = X'01', background = X'02', playtime = '42' WHERE serial = 'GAME'",
+            [],
+        )?;
+
+        game.app_path = Some("Game.zar".into());
+        game.patch_path = Some("Game-patch.zar".into());
+        db.update_title_paths(&game)?;
+
+        let loaded = db.load_titles()?;
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].title.app_path, game.app_path);
+        assert_eq!(loaded[0].title.patch_path, game.patch_path);
+        assert_eq!(loaded[0].icon.as_deref(), Some([1].as_slice()));
+        assert_eq!(db.load_background("GAME")?, Some(vec![2]));
+        assert_eq!(loaded[0].playtime.as_deref(), Some("42"));
+        assert_eq!(loaded[1].title.app_path, other.app_path);
+        assert_eq!(loaded[1].title.patch_path, None);
+        Ok(())
     }
 }

@@ -70,6 +70,16 @@ impl Action {
         }
     }
 
+    pub fn sources(self, title: &Title) -> Vec<PathBuf> {
+        title
+            .app_path
+            .iter()
+            .chain(&title.patch_path)
+            .filter(|path| is_archive(path) == (self == Self::Uncompress))
+            .cloned()
+            .collect()
+    }
+
     fn destination(self, source: &Path) -> PathBuf {
         match self {
             Self::Compress => {
@@ -153,7 +163,7 @@ impl Item {
     }
 }
 
-// Keep an ordered inventory so edits made while the prompt is open prevent deletion.
+// Compare the ordered inventories again before deleting any originals.
 fn inventory(root: &Path, cancel: &Cancellation) -> Result<Vec<Item>> {
     WalkDir::new(root)
         .follow_root_links(false)
@@ -188,9 +198,11 @@ pub struct Converted {
     output: Vec<Item>,
 }
 
-impl Converted {
-    pub fn source_is_folder(&self) -> bool {
-        self.original[0].is_dir()
+pub fn apply_paths(title: &mut Title, files: &[Converted]) {
+    for path in title.app_path.iter_mut().chain(&mut title.patch_path) {
+        if let Some(file) = files.iter().find(|file| file.source == *path) {
+            path.clone_from(&file.destination);
+        }
     }
 }
 
@@ -229,15 +241,15 @@ fn ensure_free(path: &Path) -> Result<()> {
 }
 
 pub fn convert(
-    title: &Title,
+    sources: &[PathBuf],
     action: Action,
     cancel: &Cancellation,
     mut progress: impl FnMut(&Path, &str, f32),
 ) -> Result<Vec<Converted>> {
     let mut jobs = Vec::new();
-    for source in title.app_path.iter().chain(&title.patch_path) {
+    for source in sources {
         if is_archive(source) != (action == Action::Uncompress) {
-            continue;
+            return Err(format!("The source changed: {}", source.display()).into());
         }
         let destination = action.destination(source);
         ensure_free(&destination)?;
@@ -426,6 +438,15 @@ fn unpack(
 mod tests {
     use super::*;
 
+    fn convert(
+        title: &Title,
+        action: Action,
+        cancel: &Cancellation,
+        progress: impl FnMut(&Path, &str, f32),
+    ) -> Result<Vec<Converted>> {
+        super::convert(&action.sources(title), action, cancel, progress)
+    }
+
     fn game(root: &Path) -> io::Result<Title> {
         let app = root.join("Game.v1");
         let patch = root.join("Game.v1-patch");
@@ -459,15 +480,17 @@ mod tests {
         assert_eq!(read(&app.join("sce_sys/param.sfo"))?, b"metadata");
         assert_eq!(read(&patch.join("eboot.bin"))?, b"patched");
         assert!(files.iter().all(|file| file.source.is_dir()));
-        let archived = Title {
-            app_path: Some(app),
-            patch_path: Some(patch),
-            ..Title::default()
-        };
+        let mut archived = title.clone();
+        apply_paths(&mut archived, &files);
+        assert_eq!(archived.app_path, Some(app));
+        assert_eq!(archived.patch_path, Some(patch));
         assert!(Action::for_title(&archived) == Some(Action::Uncompress));
         assert!(convert(&archived, Action::Uncompress, &Cancellation::default(), |_, _, _| {}).is_err());
         delete_originals(&files)?;
         let extracted = convert(&archived, Action::Uncompress, &Cancellation::default(), |_, _, _| {})?;
+        apply_paths(&mut archived, &extracted);
+        assert_eq!(archived.app_path, title.app_path);
+        assert_eq!(archived.patch_path, title.patch_path);
         assert_eq!(fs::read(temp.path().join("Game.v1/eboot.bin"))?, vec![7; 1_100_000]);
         assert_eq!(fs::read(temp.path().join("Game.v1-patch/eboot.bin"))?, b"patched");
         assert!(temp.path().join("Game.v1/sce_sys/empty").is_dir());
