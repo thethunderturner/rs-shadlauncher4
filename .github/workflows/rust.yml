@@ -21,6 +21,8 @@ env:
 jobs:
   build:
     strategy:
+      # Let other platforms finish even if a release runner is unavailable.
+      fail-fast: ${{ github.event_name != 'release' }}
       matrix:
         os:
           - windows-latest
@@ -125,7 +127,8 @@ jobs:
 
   attach-release-artifacts:
     name: Attach build artifacts to release
-    if: github.event_name == 'release'
+    # Publish successful builds even when another platform failed.
+    if: github.event_name == 'release' && !cancelled()
     needs: build
     runs-on: ubuntu-latest
     permissions:
