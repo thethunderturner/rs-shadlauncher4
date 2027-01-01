@@ -77,7 +77,7 @@ impl Toolbar {
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled_ui(!state.is_busy, |ui| {
+                            .add_enabled_ui(!state.is_busy && table.can_refresh(), |ui| {
                                 button(
                                     ui,
                                     "Refresh Titles",
@@ -91,7 +91,7 @@ impl Toolbar {
                             state.is_busy = state.scan.is_running() || state.compatibility.is_running();
                         }
                         if ui
-                            .add_enabled_ui(!state.is_busy, |ui| {
+                            .add_enabled_ui(!state.is_busy && table.can_refresh(), |ui| {
                                 button(
                                     ui,
                                     "Refresh Compatibility",

@@ -14,21 +14,19 @@ An egui-based game launcher for the shadPS4 emulator. This launcher helps you ef
 
 - **Game List:** See your games in a table like format. Grid view coming soon. You can search by title ID or title, by category (Demo, TV, etc), and also make your own folders which you can add any game you want.
 - **PKG Install** - Coming soon.
-- **ZArchive (.zar) Support** - Right-click a title and choose **ZAR Compression** to compress or extract the game and its patch. Each gets a separate archive beside its original folder. The launcher verifies archives before offering to delete the originals and can launch archived games directly.
+- **ZArchive (.zar) Support** - Right-click a title and choose **ZAR Compression** to compress or extract the game and its patch. Confirm which original folders or archives will be deleted before starting. The launcher verifies the archives, updates the game list, and automatically deletes the originals after successful conversion. You can launch archived games directly.
 - **Trophy Viewer** - Coming soon.
 - **DLC Viewer** - Coming soon.
 - **SFO Viewer** - Coming soon.
 - **npbind.dat Viewer** - Coming soon.
 - **Cheats & Patches** - Coming soon.
 - **Game Compatibility** - View title compatibility reports, or you can submit one.
-- **Crypto Key Manager** - Coming soon.
+- **Crypto Key Manager** - Open **Utilities → Crypto Key Manager** to load, edit, and save keys for title update checks, trophies, and package installation.
 - **Network Host Overrides** - Coming soon.
-- **User Accounts** - Coming soon.
+- **User Accounts** - Open **Manage → Manage Users** to create or delete users. Right-click a user to set their color, assign a controller port, or configure shadNet.
 - **Controls Configuration** - Coming soon.
 - **Hotkeys** - Coming soon.
 - **Per-Game Custom Configuration** - You can create custom configurations (settings) for each title and launch it with that.
-- **Game Data Cleanup** - Coming soon.
-- **Metadata Cache** - Coming soon.
 - **Desktop Shortcuts** - Coming soon.
 - **Settings** - General, Frontend, Graphics, User, Input, Network, Paths, Log, Debug, Experimental
 - **Version Manager & Changelog** - Launch your titles with releases, pre-releases or custom shadPS4 forks.

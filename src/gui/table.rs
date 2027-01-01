@@ -36,7 +36,12 @@ impl Table {
     }
 
     pub fn can_launch(&self, title: &Title) -> bool {
-        !self.zar.deleting(&title.serial)
+        !self.zar.converting(&title.serial)
+    }
+
+    pub fn can_refresh(&self) -> bool {
+        // Both refresh actions replace the loaded titles and could undo a conversion in progress.
+        !self.zar.visible()
     }
 
     pub fn stop_background_music(&mut self) {
@@ -167,7 +172,7 @@ impl Table {
                         });
 
                         let response = row.response();
-                        let can_launch = !game_log.is_running() && !self.zar.deleting(&loaded.title.serial);
+                        let can_launch = !game_log.is_running() && self.can_launch(&loaded.title);
                         let mut launch =
                             (can_launch && response.double_clicked()).then_some(LaunchConfig::PerGame);
                         if response.clicked() || response.secondary_clicked() || launch.is_some() {
@@ -215,9 +220,16 @@ impl Table {
         });
         self.custom_settings_window.show(ui, state, true);
         self.compatibility_report.show(ui.ctx());
-        if self.zar.show(ui.ctx(), game_log.active_serial()) {
-            self.sound.stop();
-            state.scan.start(ui.ctx(), &state.config);
+        if let Some(title) = self.zar.show(ui.ctx(), game_log.active_serial())
+            && let Some(loaded) = state
+                .loaded_titles
+                .loaded_titles
+                .iter_mut()
+                .find(|t| t.title.serial == title.serial)
+        {
+            loaded.title.app_path = title.app_path;
+            loaded.title.patch_path = title.patch_path;
+            return true;
         }
         folders_changed
     }
