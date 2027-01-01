@@ -1,6 +1,6 @@
 use crate::config::emulator::Config;
+use crate::gui::widgets::open_log_folder;
 use eframe::egui;
-use eframe::egui::Button;
 
 #[derive(Default)]
 pub struct LogWindow;
@@ -11,7 +11,9 @@ impl LogWindow {
             columns[0].label(egui::RichText::new("Logger").strong());
             columns[0].group(|ui| {
                 ui.checkbox(&mut config.log.enable, "Enable Logging");
-                if ui.add(Button::new("Open Log Location")).clicked() {}
+                if ui.button("Open Log Location").clicked() {
+                    open_log_folder(None);
+                }
                 ui.checkbox(&mut config.log.separate, "Separate Log Files");
                 ui.checkbox(&mut config.log.sync, "Log Sync");
                 ui.checkbox(&mut config.log.skip_duplicate, "Skip duplicate lines");

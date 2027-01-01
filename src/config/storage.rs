@@ -43,6 +43,17 @@ pub fn user_directory() -> io::Result<PathBuf> {
     Ok(executable_directory()?.join("user"))
 }
 
+pub fn title_log_path(log_dir: &Path, serial: &str) -> Option<PathBuf> {
+    if serial.is_empty()
+        || !serial
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(log_dir.join(format!("{serial}.log")))
+}
+
 fn create_default_json<T: Default + Serialize>(path: &Path) -> io::Result<()> {
     let mut contents = serde_json::to_vec_pretty(&T::default()).map_err(io::Error::other)?;
     contents.push(b'\n');
