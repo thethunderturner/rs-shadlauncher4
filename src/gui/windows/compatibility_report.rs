@@ -1,4 +1,4 @@
-use crate::config::storage::user_directory;
+use crate::config::storage::{title_log_path, user_directory};
 use crate::library::title::Title;
 use eframe::egui;
 use form_urlencoded::Serializer;
@@ -111,19 +111,12 @@ fn prepare_submission(serial: &str, name: &str, version: &str, details: &RunDeta
 }
 
 fn read_latest_run(serial: &str) -> Option<RunDetails> {
-    if serial.is_empty()
-        || !serial
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return None;
-    }
     let dir = user_directory().ok()?.join("log");
-    let title_log = format!("{serial}.log");
-    [(&title_log[..], true), ("shadps4.log", false)]
+    let title_log = title_log_path(&dir, serial)?;
+    [(title_log, true), (dir.join("shadps4.log"), false)]
         .into_iter()
-        .filter_map(|(filename, per_title)| {
-            let file = File::open(dir.join(filename)).ok()?;
+        .filter_map(|(path, per_title)| {
+            let file = File::open(path).ok()?;
             let modified = file.metadata().and_then(|metadata| metadata.modified()).ok();
             let details = parse_run(BufReader::new(file), serial, per_title)?;
             Some((modified, details))

@@ -1,5 +1,6 @@
 use crate::config::emulator::Config;
 use crate::config::launcher::Launcher;
+use crate::config::storage::{title_log_path, user_directory};
 use crate::emulation::process::LaunchConfig;
 use crate::gui::windows::compatibility_report::{CompatibilityReport, ISSUES_URL};
 use crate::gui::windows::settings::SettingsWindow;
@@ -164,7 +165,10 @@ impl RowWidget {
             if let Some(path) = title.patch_path.as_deref() {
                 open_folder_button(ui, "Patch folder", Some(path));
             }
-            let _ = ui.button("Log Folder");
+            if ui.button("Log Folder").clicked() {
+                ui.close();
+                open_log_folder(Some(&title.serial));
+            }
             ui.add_enabled(false, egui::Button::new("Save Data folder"))
                 .on_disabled_hover_text("Coming soon");
         });
@@ -271,6 +275,75 @@ impl RowWidget {
     }
 }
 
+pub fn open_log_folder(serial: Option<&str>) {
+    let result = user_directory().and_then(|user| {
+        let path = user.join("log");
+        std::fs::create_dir_all(&path)?;
+        if let Some(log) = existing_title_log(&path, serial)
+            && reveal_file(&log)
+        {
+            return Ok(());
+        }
+        open::that_detached(path)
+    });
+    if let Err(error) = result {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Could not open log folder")
+            .set_description(error.to_string())
+            .show();
+    }
+}
+
+fn existing_title_log(dir: &Path, serial: Option<&str>) -> Option<std::path::PathBuf> {
+    title_log_path(dir, serial?).filter(|path| path.is_file())
+}
+
+#[cfg(windows)]
+fn reveal_file(path: &Path) -> bool {
+    std::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(path)
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_file(path: &Path) -> bool {
+    std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn reveal_file(path: &Path) -> bool {
+    let Ok(uri) = url::Url::from_file_path(path) else {
+        return false;
+    };
+    // dbus-send uses commas to separate array elements.
+    let uri = uri.as_str().replace(',', "%2C");
+    std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--reply-timeout=1500",
+            "--dest=org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            &format!("array:string:{uri}"),
+            "string:",
+        ])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn reveal_file(_path: &Path) -> bool {
+    false
+}
+
 fn open_folder_button(ui: &mut Ui, label: &str, path: Option<&Path>) {
     if ui.add_enabled(path.is_some(), egui::Button::new(label)).clicked()
         && let Some(path) = path
@@ -333,4 +406,25 @@ fn folder_menu(ui: &mut Ui, launcher: &mut Launcher, serial: &str, remove: bool)
         ui.add(egui::Label::new(egui::RichText::new(error).color(ui.visuals().error_fg_color)).wrap());
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_selection_requires_a_matching_title_file() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("log folder");
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("shadps4.log"), b"")?;
+        std::fs::write(temp.path().join("outside.log"), b"")?;
+        let log = dir.join("CUSA01234.log");
+        std::fs::write(&log, b"")?;
+        assert_eq!(existing_title_log(&dir, Some("CUSA01234")), Some(log));
+        assert_eq!(existing_title_log(&dir, Some("CUSA99999")), None);
+        assert_eq!(existing_title_log(&dir, Some("../outside")), None);
+        assert_eq!(existing_title_log(&dir, None), None);
+        Ok(())
+    }
 }
