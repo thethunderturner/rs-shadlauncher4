@@ -33,6 +33,10 @@ impl GeneralWindow {
                             }
                         });
                 });
+                ui.label(egui::RichText::new("Red Zone CPU patches").strong());
+                ui.group(|ui| {
+                    ui.checkbox(&mut config.general.redzone_patches, "Enable Red-Zone CPU patches");
+                });
                 ui.label(egui::RichText::new("Miscellaneous").strong());
                 ui.group(|ui| {
                     ui.checkbox(&mut config.general.show_splash, "Show Splash Screen When Launching Game");
