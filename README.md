@@ -17,7 +17,7 @@ An egui-based game launcher for the shadPS4 emulator. This launcher helps you ef
 - **ZArchive (.zar) Support** - Right-click a title and choose **ZAR Compression** to compress or extract the game and its patch. Confirm which original folders or archives will be deleted before starting. The launcher verifies the archives, updates the game list, and automatically deletes the originals after successful conversion. You can launch archived games directly.
 - **Trophy Viewer** - Coming soon.
 - **DLC Viewer** - Coming soon.
-- **SFO Viewer** - Coming soon.
+- **SFO Viewer** - Right-click a title and choose **SFO Viewer**. Select **App** or **Patch** to inspect its `param.sfo` in a dark table with keys, types, values, and descriptions for supported fields. Edit text or unsigned integers inline, then **Save** or **Discard** your changes before switching files or closing. `TITLE_ID`, `CONTENT_ID`, raw data, and special-format fields are read-only. Extract ZAR archives before editing.
 - **npbind.dat Viewer** - Coming soon.
 - **Cheats & Patches** - Coming soon.
 - **Game Compatibility** - View title compatibility reports, or you can submit one.
