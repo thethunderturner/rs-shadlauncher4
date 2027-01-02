@@ -1,6 +1,7 @@
 use crate::sfo::internal::data_table::{SfoDataTable, SfoValue};
 use crate::sfo::internal::header::read_header;
 use crate::sfo::internal::index_table::read_index;
+use crate::sfo::reader::parse_sfo;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Write};
 use std::path::Path;
@@ -14,7 +15,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 // Keep the original keys, offsets, formats, reserved lengths, and unrelated bytes.
 // Editing a value must fit the space reserved for that field in the SFO.
-fn update_bytes(mut bytes: Vec<u8>, table: &SfoDataTable) -> io::Result<Vec<u8>> {
+fn update_bytes(mut bytes: Vec<u8>, original: &SfoDataTable, table: &SfoDataTable) -> io::Result<Vec<u8>> {
+    if &parse_sfo(&bytes)?.data_table != original {
+        return Err(invalid("The SFO changed on disk. Reopen the viewer before editing."));
+    }
     let mut cursor = Cursor::new(&bytes);
     let header = read_header(&mut cursor)?;
     if header.magic != *b"\0PSF" {
@@ -34,7 +38,8 @@ fn update_bytes(mut bytes: Vec<u8>, table: &SfoDataTable) -> io::Result<Vec<u8>>
         return Err(invalid("The SFO fields have changed. Re-scan the games before editing."));
     }
     let index = read_index(&mut cursor, header.index_table_entries)?;
-    let mut updates = Vec::with_capacity(count);
+    let mut ranges = Vec::with_capacity(count);
+    let mut updates = Vec::new();
     for (number, (entry, param)) in index.entries.iter().zip(&table.params).enumerate() {
         let key_start = keys_start
             .checked_add(entry.key_offset as usize)
@@ -57,6 +62,13 @@ fn update_bytes(mut bytes: Vec<u8>, table: &SfoDataTable) -> io::Result<Vec<u8>>
             .ok_or_else(|| invalid("Invalid data length."))?;
         if end > bytes.len() || entry.param_len > entry.param_max_len {
             return Err(invalid("Invalid or overlapping SFO value ranges."));
+        }
+        if start != end {
+            ranges.push((start, end));
+        }
+        // Preserve the exact encoding and padding of every untouched field.
+        if param.data == original.params[number].data {
+            continue;
         }
         let value = match (&param.data, entry.param_fmt) {
             (SfoValue::Utf8(text), 0x0004 | 0x0204) => {
@@ -81,11 +93,6 @@ fn update_bytes(mut bytes: Vec<u8>, table: &SfoDataTable) -> io::Result<Vec<u8>>
         }
         updates.push((20 + number * 16 + 4, start, end, value));
     }
-    let mut ranges: Vec<_> = updates
-        .iter()
-        .filter(|(_, start, end, _)| start != end)
-        .map(|(_, start, end, _)| (*start, *end))
-        .collect();
     ranges.sort_unstable();
     if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
         return Err(invalid("Overlapping SFO value ranges."));
@@ -98,13 +105,13 @@ fn update_bytes(mut bytes: Vec<u8>, table: &SfoDataTable) -> io::Result<Vec<u8>>
     Ok(bytes)
 }
 
-pub fn write_sfo(path: &Path, table: &SfoDataTable) -> io::Result<()> {
+pub fn write_sfo(path: &Path, original: &SfoDataTable, table: &SfoDataTable) -> io::Result<()> {
     let path = fs::canonicalize(path)?;
     let permissions = fs::metadata(&path)?.permissions();
     if permissions.readonly() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The SFO file is read-only."));
     }
-    let bytes = update_bytes(fs::read(&path)?, table)?;
+    let bytes = update_bytes(fs::read(&path)?, original, table)?;
     let temp = path.with_file_name(format!(
         ".param.sfo.{}.{}.tmp",
         std::process::id(),

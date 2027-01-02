@@ -4,7 +4,6 @@ use crate::gui::windows::progress::Progress;
 use crate::library::cache::{Db, LoadedTitles};
 use crate::library::title::{Title, find_background, find_icon};
 use crate::library::zar;
-use crate::sfo::parse_param::attribute::{supports_neo, supports_vr};
 use crate::sfo::reader::parse_sfo;
 use std::collections::BTreeMap;
 use std::fs;
@@ -181,11 +180,6 @@ impl Scan {
             .unwrap_or_default();
             let is_patch = folder_name.ends_with("-patch") || folder_name.ends_with("-UPDATE");
 
-            let attribute_bytes = data_table
-                .find_integer("ATTRIBUTE")
-                .unwrap_or_default()
-                .to_le_bytes();
-
             let title = titles.entry(serial.clone()).or_insert_with(|| Title {
                 parent_dir: parent_dir.clone(),
                 serial,
@@ -205,17 +199,7 @@ impl Scan {
                 }
             }
 
-            // Patch metadata wins, even when the app is scanned afterward.
-            if is_patch || title.patch_path.is_none() {
-                title.name = data_table.find_string("TITLE").unwrap_or_default();
-                title.publisher_id = data_table.find_string("CONTENT_ID").unwrap_or_default();
-                title.version = data_table.find_string("APP_VER").unwrap_or_default();
-                title.fw = data_table.find_integer("SYSTEM_VER").unwrap_or_default();
-                title.app_type = data_table.find_integer("APP_TYPE");
-                title.category = data_table.find_string("CATEGORY").unwrap_or_default();
-                title.supports_vr = supports_vr(attribute_bytes);
-                title.supports_neo = supports_neo(attribute_bytes);
-            }
+            title.apply_sfo(&data_table, is_patch);
 
             if is_patch {
                 title.patch_path = Some(title_path);

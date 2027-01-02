@@ -117,6 +117,31 @@ impl Db {
         Ok(())
     }
 
+    pub fn update_title_metadata(&self, title: &Title) -> std::io::Result<()> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE titles SET name = ?1, publisher_id = ?2, version = ?3, fw = ?4,
+                app_type = ?5, category = ?6, supports_vr = ?7, supports_neo = ?8 WHERE serial = ?9",
+                params![
+                    title.name,
+                    title.publisher_id,
+                    title.version,
+                    title.fw,
+                    title.app_type,
+                    title.category,
+                    title.supports_vr,
+                    title.supports_neo,
+                    title.serial,
+                ],
+            )
+            .map_err(std::io::Error::other)?;
+        if updated == 0 {
+            return Err(std::io::Error::other(format!("{} is missing from the cache.", title.serial)));
+        }
+        Ok(())
+    }
+
     pub fn save_titles(&mut self, titles: &[Title]) -> rusqlite::Result<()> {
         self.save_titles_with_progress(titles, |_, _| {})
     }
@@ -248,7 +273,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zar_path_update_preserves_cached_data_and_other_titles() -> Result<(), Box<dyn std::error::Error>> {
+    fn path_and_metadata_updates_preserve_artwork_playtime_and_other_titles()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut db = Db {
             conn: Connection::open_in_memory()?,
         };
@@ -274,9 +300,18 @@ mod tests {
         game.app_path = Some("Game.zar".into());
         game.patch_path = Some("Game-patch.zar".into());
         db.update_title_paths(&game)?;
+        game.name = "Edited".into();
+        game.supports_vr = true;
+        game.version = "02.00".into();
+        db.update_title_metadata(&game)?;
 
-        let loaded = db.load_titles()?;
+        let mut loaded = db.load_titles()?;
+        loaded.sort_by(|a, b| a.title.serial.cmp(&b.title.serial));
         assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].title.name, "Edited");
+        assert_eq!(loaded[0].title.version, "02.00");
+        assert!(loaded[0].title.supports_vr);
+        assert!(loaded[1].title.name.is_empty());
         assert_eq!(loaded[0].title.app_path, game.app_path);
         assert_eq!(loaded[0].title.patch_path, game.patch_path);
         assert_eq!(loaded[0].icon.as_deref(), Some([1].as_slice()));

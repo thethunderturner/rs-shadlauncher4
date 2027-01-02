@@ -4,6 +4,7 @@ use crate::gui::game_log::GameLog;
 use crate::gui::widgets::RowWidget;
 use crate::gui::windows::compatibility_report::CompatibilityReport;
 use crate::gui::windows::settings::SettingsWindow;
+use crate::gui::windows::sfo_viewer::SfoViewer;
 use crate::gui::windows::zar::ZarWindow;
 use crate::launcher::themes::table_visuals;
 use crate::library::attrac9::Player;
@@ -22,6 +23,7 @@ pub struct Table {
     sound: Player,
     custom_settings_window: SettingsWindow, // for the custom settings
     compatibility_report: CompatibilityReport,
+    sfo_viewer: SfoViewer,
     zar: ZarWindow,
 }
 
@@ -205,6 +207,17 @@ impl Table {
                                 can_launch,
                                 &mut self.compatibility_report,
                             );
+                            let title = &loaded.title;
+                            let can_view = !state.is_busy
+                                && !self.zar.converting(&title.serial)
+                                && (title.app_path.is_some() || title.patch_path.is_some());
+                            if ui
+                                .add_enabled(can_view, egui::Button::new("SFO Viewer"))
+                                .clicked()
+                            {
+                                self.sfo_viewer.open(title);
+                                ui.close();
+                            }
                             self.zar
                                 .menu(ui, &loaded.title, !game_log.is_running() && !state.is_busy);
                             folders_changed |= changed;
@@ -220,6 +233,7 @@ impl Table {
         });
         self.custom_settings_window.show(ui, state, true);
         self.compatibility_report.show(ui.ctx());
+        let metadata_changed = self.sfo_viewer.show(ui.ctx(), &mut state.loaded_titles);
         if let Some(title) = self.zar.show(ui.ctx(), game_log.active_serial())
             && let Some(loaded) = state
                 .loaded_titles
@@ -231,7 +245,7 @@ impl Table {
             loaded.title.patch_path = title.patch_path;
             return true;
         }
-        folders_changed
+        folders_changed || metadata_changed
     }
 
     fn show_background(&self, ui: &mut Ui, state: &State) {

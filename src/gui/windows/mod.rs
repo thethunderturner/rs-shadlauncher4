@@ -7,6 +7,7 @@ pub mod file;
 pub mod manage;
 pub mod progress;
 pub mod settings;
+pub mod sfo_viewer;
 pub mod title_updates;
 pub mod update;
 pub mod version_manager;

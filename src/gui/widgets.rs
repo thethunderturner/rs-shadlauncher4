@@ -233,8 +233,6 @@ impl RowWidget {
                 .unwrap_or(false);
         ui.add_enabled(false, egui::Button::new("Cheats/Patches"));
         ui.add_enabled(false, egui::Button::new("Trophy Viewer"));
-        ui.add_enabled(false, egui::Button::new("SFO Viewer"))
-            .on_disabled_hover_text("SFO Viewer is not implemented yet.");
         ui.menu_button("Copy Info", |ui| {
             for (label, value) in [
                 ("Name", &loaded_title.title.name),
